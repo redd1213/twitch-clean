@@ -1,0 +1,1081 @@
+/**
+ * Contournement SSAI expérimental (inspiré de TwitchAdSolutions / TTV-AB "vaft").
+ *
+ * Twitch charge les playlists HLS dans un Web Worker, mais certaines versions
+ * les récupèrent sur le thread principal. On installe donc le même moteur dans
+ * les deux contextes :
+ *   - page : hook de window.fetch (capture du hash GQL + playlists)
+ *   - worker : window.Worker remplacé, code injecté dans le worker vidéo
+ *
+ * Le moteur détecte les marqueurs de pub dans le manifeste M3U8 et substitue
+ * une playlist "propre" obtenue avec un autre type de lecteur.
+ *
+ * En cas d'échec, la playlist d'origine est renvoyée telle quelle.
+ */
+(() => {
+  'use strict';
+
+  if (window.__twabHlsInstalled) return;
+  window.__twabHlsInstalled = true;
+
+  const VAFT_OFF_ATTR = 'data-twab-vaft-off';
+
+  const CFG = {
+    clientId: 'kimne78kx3ncx6brgo4mv6wki5h1ko',
+    hashFallback: 'ed230aa1e33e07eebb8928504583da78a5173989fadfb1ac94be06a04f3cdbe9',
+    playerTypes: ['popout', 'embed', 'mobile_web', 'autoplay', 'picture-by-picture', 'site'],
+    // Budget maximal consacre a la recherche d'une source propre, pour ne
+    // jamais bloquer le demarrage du flux plus de ~2,5 s.
+    maxBackupMs: 2500,
+
+    // Substitution des le manifeste racine (encodings). Le lecteur ne voit
+    // alors qu'une seule session (la propre) : plus de melange de variantes
+    // entre deux sessions, qui provoquait l'erreur 4000 du lecteur.
+    encodingsSubstitution: true,
+    maxEncodingsMs: 3000,
+
+    // Substitution au niveau de la variante (repli, notamment pendant un
+    // mid-roll : une session fraiche n'a pas la pub mid-roll de la session
+    // courante). La resolution ET le codec doivent correspondre pour eviter
+    // les erreurs de decodage 3000/4000.
+    variantSubstitution: true,
+
+    // Remplacement des segments publicitaires par un filler muet/noir
+    // (methode "strip" de TwitchAdSolutions). Ne s'active que si aucune
+    // source propre n'existe. Desactivable via l'attribut data-twab-strip-off.
+    stripAds: true,
+    adSegmentTtl: 300000,
+    adFillerB64: 'AAAAKGZ0eXBtcDQyAAAAAWlzb21tcDQyZGFzaGF2YzFpc282aGxzZgAABEltb292AAAAbG12aGQAAAAAAAAAAAAAAAAAAYagAAAAAAABAAABAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADAAABqHRyYWsAAABcdGtoZAAAAAMAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAURtZGlhAAAAIG1kaGQAAAAAAAAAAAAAAAAAALuAAAAAAFXEAAAAAAAtaGRscgAAAAAAAAAAc291bgAAAAAAAAAAAAAAAFNvdW5kSGFuZGxlcgAAAADvbWluZgAAABBzbWhkAAAAAAAAAAAAAAAkZGluZgAAABxkcmVmAAAAAAAAAAEAAAAMdXJsIAAAAAEAAACzc3RibAAAAGdzdHNkAAAAAAAAAAEAAABXbXA0YQAAAAAAAAABAAAAAAAAAAAAAgAQAAAAALuAAAAAAAAzZXNkcwAAAAADgICAIgABAASAgIAUQBUAAAAAAAAAAAAAAAWAgIACEZAGgICAAQIAAAAQc3R0cwAAAAAAAAAAAAAAEHN0c2MAAAAAAAAAAAAAABRzdHN6AAAAAAAAAAAAAAAAAAAAEHN0Y28AAAAAAAAAAAAAAeV0cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAACAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAoAAAAFoAAAAAAGBbWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAA9CQAAAAABVxAAAAAAALWhkbHIAAAAAAAAAAHZpZGUAAAAAAAAAAAAAAABWaWRlb0hhbmRsZXIAAAABLG1pbmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAAOxzdGJsAAAAoHN0c2QAAAAAAAAAAQAAAJBhdmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAoABaABIAAAASAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGP//AAAAOmF2Y0MBTUAe/+EAI2dNQB6WUoFAX/LgLUBAQFAAAD6AAA6mDgAAHoQAA9CW7y4KAQAEaOuPIAAAABBzdHRzAAAAAAAAAAAAAAAQc3RzYwAAAAAAAAAAAAAAFHN0c3oAAAAAAAAAAAAAAAAAAAAQc3RjbwAAAAAAAAAAAAAASG12ZXgAAAAgdHJleAAAAAAAAAABAAAAAQAAAC4AAAAAAoAAAAAAACB0cmV4AAAAAAAAAAIAAAABAACCNQAAAAACQAAA',
+
+    adSignifiers: [
+      'stitched-ad',
+      'stitched',
+      'twitch-stitched',
+      'EXT-X-CUE-OUT',
+      'EXT-X-DATERANGE:CLASS="twitch-maf-ad"',
+      'EXT-X-DATERANGE:CLASS="twitch-trigger"'
+    ]
+  };
+
+  const LOG = (...args) => {
+    const line =
+      '[Twitch Clean] ' +
+      args
+        .map((value) => {
+          if (typeof value === 'string') return value;
+          try {
+            return JSON.stringify(value);
+          } catch {
+            return String(value);
+          }
+        })
+        .join(' ');
+    try {
+      console.log(line);
+    } catch {
+      /* ignore */
+    }
+    try {
+      window.postMessage({ __twab: 'log', line }, location.origin);
+    } catch {
+      /* ignore */
+    }
+  };
+
+  /* ================================================================== */
+  /* MOTEUR AUTONOME (sérialisé dans le worker)                          */
+  /* ================================================================== */
+  function createEngine(cfg, deps) {
+    'use strict';
+
+    const streams = Object.create(null);
+    const variantIndex = Object.create(null);
+    const sourceCache = Object.create(null);
+    const failCache = Object.create(null);
+    const searchAttempts = Object.create(null);
+    const log = deps.log || function () {};
+
+    // Segments publicitaires identifies dans les playlists (methode "strip").
+    const adSegments = new Map();
+    const stripLogAt = Object.create(null);
+    const detectLogAt = Object.create(null);
+    let fillerBytes = null;
+
+    function parseAttributes(str) {
+      const out = {};
+      const re = /([^=,]+)=("[^"]*"|[^,]*)/g;
+      let m;
+      while ((m = re.exec(str)) !== null) {
+        let value = m[2];
+        if (value.startsWith('"') && value.endsWith('"')) value = value.slice(1, -1);
+        out[m[1].trim()] = value;
+      }
+      return out;
+    }
+
+    function hasAds(text) {
+      for (let i = 0; i < cfg.adSignifiers.length; i++) {
+        if (text.indexOf(cfg.adSignifiers[i]) !== -1) return true;
+      }
+      return false;
+    }
+
+    // Type de coupure annonce par Twitch. Pendant un MIDROLL, toutes les
+    // sessions du stream sont publicitaires : chercher une autre session est
+    // inutile. Pendant un PREROLL, une session fraiche peut etre propre.
+    function adRollKind(text) {
+      const lines = text.split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        if (lines[i].indexOf('stitched-ad') === -1) continue;
+        if (/"MIDROLL"|"midroll"/.test(lines[i]) || lines[i].indexOf('MIDROLL') !== -1) {
+          return 'midroll';
+        }
+        if (/"PREROLL"|"preroll"/.test(lines[i]) || lines[i].indexOf('PREROLL') !== -1) {
+          return 'preroll';
+        }
+      }
+      return 'unknown';
+    }
+
+    function adDurationMs(text) {
+      const m =
+        text.match(/X-TV-TWITCH-AD-POD-FILLED-DURATION="([\d.]+)"/) ||
+        text.match(/\bDURATION=([\d.]+)/);
+      return m ? (parseFloat(m[1]) || 0) * 1000 : 0;
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* METHODE "STRIP" : remplacer les segments pub par un filler muet.   */
+    /* Twitch marque les segments de contenu par ",live" dans #EXTINF ;    */
+    /* les segments publicitaires n'ont pas ce suffixe.                    */
+    /* ------------------------------------------------------------------ */
+
+    function resolveSegment(raw, base) {
+      try {
+        return new URL(raw, base).toString();
+      } catch {
+        return raw;
+      }
+    }
+
+    function stripPlaylist(url, text) {
+      const lines = text.replace(/\r/g, '').split('\n');
+      let stripped = 0;
+      let duration = 0;
+
+      for (let i = 0; i < lines.length; i++) {
+        if (lines[i].indexOf('stitched-ad') !== -1) {
+          const m =
+            lines[i].match(/X-TV-TWITCH-AD-POD-FILLED-DURATION="([\d.]+)"/) ||
+            lines[i].match(/\bDURATION=([\d.]+)/);
+          if (m) duration = parseFloat(m[1]) || 0;
+        }
+      }
+
+      for (let i = 0; i < lines.length - 1; i++) {
+        if (lines[i].startsWith('#EXTINF') && !lines[i].includes(',live')) {
+          const raw = lines[i + 1].trim();
+          if (raw && !raw.startsWith('#')) {
+            adSegments.set(resolveSegment(raw, url), Date.now());
+            adSegments.set(raw, Date.now());
+            stripped++;
+          }
+        }
+      }
+
+      if (stripped === 0 && text.indexOf('stitched-ad') === -1) {
+        return { text, stripped: 0, duration };
+      }
+
+      for (let i = 0; i < lines.length; i++) {
+        if (lines[i].startsWith('#EXT-X-TWITCH-PREFETCH:')) {
+          lines[i] = '';
+          continue;
+        }
+        lines[i] = lines[i]
+          .replace(/(X-TV-TWITCH-AD-URL=")[^"]*(")/g, '$1https://twitch.tv$2')
+          .replace(/(X-TV-TWITCH-AD-CLICK-TRACKING-URL=")[^"]*(")/g, '$1https://twitch.tv$2');
+      }
+
+      const now = Date.now();
+      const ttl = cfg.adSegmentTtl || 300000;
+      adSegments.forEach((at, key) => {
+        if (now - at > ttl) adSegments.delete(key);
+      });
+
+      return { text: lines.join('\n'), stripped, duration };
+    }
+
+    function isAdSegment(url) {
+      if (typeof url !== 'string') return false;
+      const at = adSegments.get(url) || adSegments.get(url.split('?')[0]);
+      return !!at && Date.now() - at < (cfg.adSegmentTtl || 300000);
+    }
+
+    function adFiller() {
+      if (!fillerBytes) {
+        try {
+          const bin = atob(cfg.adFillerB64);
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          fillerBytes = bytes;
+        } catch {
+          return null;
+        }
+      }
+      return new Response(fillerBytes, {
+        status: 200,
+        headers: { 'content-type': 'video/mp4' }
+      });
+    }
+
+    function absolute(url) {
+      try {
+        return new URL(url, 'https://usher.ttvnw.net').toString();
+      } catch {
+        return url;
+      }
+    }
+
+    function processEncodings(channel, text) {
+      const lines = text.split(/\r?\n/);
+      for (let i = 0; i < lines.length - 1; i++) {
+        if (!lines[i].startsWith('#EXT-X-STREAM-INF')) continue;
+        const attrs = parseAttributes(lines[i].slice(lines[i].indexOf(':') + 1));
+        if (!attrs.RESOLUTION) continue;
+        const url = absolute(lines[i + 1].trim());
+        if (!url) continue;
+        const info = {
+          channel,
+          resolution: attrs.RESOLUTION,
+          frameRate: attrs['FRAME-RATE'] || '',
+          codecs: attrs.CODECS || ''
+        };
+        variantIndex[url] = info;
+        variantIndex[url.split('?')[0]] = info;
+      }
+    }
+
+    function findVariant(encodings, target, strict) {
+      const lines = encodings.split(/\r?\n/);
+      const [tw, th] = String(target.resolution).split('x').map(Number);
+      const targetArea = (tw || 0) * (th || 0);
+      let best = null;
+      let bestDiff = Infinity;
+
+      for (let i = 0; i < lines.length - 1; i++) {
+        if (!lines[i].startsWith('#EXT-X-STREAM-INF')) continue;
+        const attrs = parseAttributes(lines[i].slice(lines[i].indexOf(':') + 1));
+        if (!attrs.RESOLUTION) continue;
+        if (strict && attrs.RESOLUTION !== target.resolution) continue;
+        const [w, h] = String(attrs.RESOLUTION).split('x').map(Number);
+        const diff = Math.abs((w || 0) * (h || 0) - targetArea);
+        const sameRate = target.frameRate && attrs['FRAME-RATE'] === target.frameRate ? -1 : 0;
+        // Meme codec prioritaire : un changement H.264 <-> HEVC en plein flux
+        // provoque une erreur de decodage.
+        const codecPenalty =
+          target.codecs && attrs.CODECS && attrs.CODECS !== target.codecs ? 1000000 : 0;
+        const score = diff + sameRate + codecPenalty;
+        if (score < bestDiff) {
+          bestDiff = score;
+          best = absolute(lines[i + 1].trim());
+        }
+      }
+      return best;
+    }
+
+    function buildUsherUrl(channel, stream, token) {
+      const usher = new URL(
+        'https://usher.ttvnw.net/api/' +
+          (stream.apiV2 ? 'v2/' : '') +
+          'channel/hls/' +
+          channel +
+          '.m3u8'
+      );
+      if (stream.usherParams) {
+        const params = new URLSearchParams(stream.usherParams);
+        params.forEach((value, key) => {
+          if (key !== 'sig' && key !== 'token') usher.searchParams.set(key, value);
+        });
+      }
+      usher.searchParams.set('sig', token.signature);
+      usher.searchParams.set('token', token.value);
+      return usher.toString();
+    }
+
+    async function requestToken(channel, playerType) {
+      let tokenResult = await deps.gql(channel, playerType, true);
+      if (!tokenResult || tokenResult.status !== 200) {
+        tokenResult = await deps.gql(channel, playerType, false);
+      }
+      if (!tokenResult || tokenResult.status !== 200) return null;
+      try {
+        const payload = JSON.parse(tokenResult.body);
+        const token = payload && payload.data && payload.data.streamPlaybackAccessToken;
+        if (!token || !token.value || !token.signature) return null;
+        return token;
+      } catch {
+        return null;
+      }
+    }
+
+    // Qualite maximale (surface en pixels) proposee par un manifeste racine.
+    function maxResolutionArea(encodings) {
+      if (!encodings) return 0;
+      let best = 0;
+      const lines = encodings.split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        if (!lines[i].startsWith('#EXT-X-STREAM-INF')) continue;
+        const attrs = parseAttributes(lines[i].slice(lines[i].indexOf(':') + 1));
+        const m = /^(\d+)x(\d+)$/.exec(attrs.RESOLUTION || '');
+        if (!m) continue;
+        const area = Number(m[1]) * Number(m[2]);
+        if (area > best) best = area;
+      }
+      return best;
+    }
+
+    // Choisit la variante la plus haute (avec resolution) pour verifier
+    // qu'une session est reellement propre avant de la donner au lecteur.
+    function probeVariant(encodings) {
+      const lines = encodings.split(/\r?\n/);
+      let best = null;
+      let bestBw = -1;
+      for (let i = 0; i < lines.length - 1; i++) {
+        if (!lines[i].startsWith('#EXT-X-STREAM-INF')) continue;
+        const attrs = parseAttributes(lines[i].slice(lines[i].indexOf(':') + 1));
+        if (!attrs.RESOLUTION) continue;
+        const bw = Number(attrs.BANDWIDTH) || 0;
+        if (bw > bestBw) {
+          bestBw = bw;
+          best = absolute(lines[i + 1].trim());
+        }
+      }
+      return best;
+    }
+
+    // Attend au plus `ms` une promesse ; renvoie null en cas de depassement.
+    function withTimeout(promise, ms) {
+      return new Promise((resolve) => {
+        let settled = false;
+        const timer = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            resolve(null);
+          }
+        }, ms);
+        promise.then(
+          (value) => {
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              resolve(value);
+            }
+          },
+          () => {
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              resolve(null);
+            }
+          }
+        );
+      });
+    }
+
+    // Renvoie la premiere reponse non nulle (donc la session propre la plus
+    // rapide), sans attendre les autres tentatives.
+    function firstClean(promises) {
+      return new Promise((resolve) => {
+        let done = false;
+        let pending = promises.length;
+        if (!pending) {
+          resolve(null);
+          return;
+        }
+        promises.forEach((promise) => {
+          promise.then((value) => {
+            pending--;
+            if (done) return;
+            if (value) {
+              done = true;
+              resolve(value);
+            } else if (pending === 0) {
+              done = true;
+              resolve(null);
+            }
+          });
+        });
+      });
+    }
+
+    async function tryCleanEncodings(channel, stream, playerType, originalTextPromise) {
+      try {
+        const token = await requestToken(channel, playerType);
+        if (!token) return null;
+        const response = await deps.fetch(buildUsherUrl(channel, stream, token));
+        if (response.status !== 200) return null;
+        const text = await response.text();
+        if (!text || text.indexOf('#EXTM3U') === -1 || text.indexOf('#EXT-X-STREAM-INF') === -1) {
+          return null;
+        }
+
+        // Certains playerTypes (autoplay, picture-by-picture) ne servent que
+        // du 360p/160p. Si on adoptait une telle session au niveau racine, le
+        // lecteur perdrait toute la qualite source. On exige donc que la
+        // session propre couvre au moins la qualite du manifeste d'origine.
+        const originalText = originalTextPromise ? await originalTextPromise : null;
+        const originalArea = maxResolutionArea(originalText);
+        if (originalArea > 0 && maxResolutionArea(text) < originalArea) {
+          log(playerType + ' : qualite insuffisante (pas la source)');
+          return null;
+        }
+
+        // Le manifeste racine ne contient jamais de pub : ce sont les variantes
+        // qui en portent. On verifie donc une variante avant d'adopter cette
+        // session, sinon on remplacerait juste le manifeste sans rien retirer.
+        const probeUrl = probeVariant(text);
+        if (probeUrl) {
+          const probeResponse = await deps.fetch(probeUrl);
+          if (probeResponse.status !== 200) return null;
+          const probeText = await probeResponse.text();
+          if (hasAds(probeText)) {
+            log(playerType + ' : flux encore publicitaire');
+            return null;
+          }
+        }
+
+        return { text, playerType };
+      } catch (err) {
+        log('encodings ' + playerType + ' : erreur ' + (err && err.message));
+        return null;
+      }
+    }
+
+    // Les types de lecteur sont interroges en parallele : des qu'une session
+    // propre repond, on l'utilise (au lieu d'attendre la somme des tentatives).
+    async function getCleanEncodings(channel, stream, originalTextPromise) {
+      const started = Date.now();
+      const clean = await firstClean(
+        cfg.playerTypes.map((playerType) =>
+          withTimeout(
+            tryCleanEncodings(channel, stream, playerType, originalTextPromise),
+            cfg.maxEncodingsMs || 3000
+          )
+        )
+      );
+      if (clean) {
+        log('encodings propres via ' + clean.playerType + ' (' + (Date.now() - started) + ' ms)');
+        return clean;
+      }
+      log('aucune session propre au demarrage (' + (Date.now() - started) + ' ms)');
+      return null;
+    }
+
+    async function tryCleanBackup(channel, stream, info, playerType) {
+      try {
+        const token = await requestToken(channel, playerType);
+        if (!token) return null;
+        const encResponse = await deps.fetch(buildUsherUrl(channel, stream, token));
+        if (encResponse.status !== 200) return null;
+        const encodings = await encResponse.text();
+
+        // Correspondance exacte obligatoire : renvoyer une variante d'une
+        // autre resolution au niveau demande provoque l'erreur 4000.
+        const variantUrl = findVariant(encodings, info, true);
+        if (!variantUrl) return null;
+
+        const variantResponse = await deps.fetch(variantUrl);
+        if (variantResponse.status !== 200) return null;
+        const variantText = await variantResponse.text();
+        if (!variantText) return null;
+
+        if (hasAds(variantText)) {
+          log(playerType + ' : flux encore publicitaire');
+          return null;
+        }
+        return { text: variantText, variantUrl, playerType };
+      } catch (err) {
+        log('source ' + playerType + ' : erreur ' + (err && err.message));
+        return null;
+      }
+    }
+
+    async function getCleanBackup(channel, stream, info) {
+      const started = Date.now();
+      // On interroge une NOUVELLE session pour chaque type, y compris celui
+      // de la session courante : une pub (mid-roll) est attachee a la session,
+      // pas au playerType, donc une session fraiche n'a pas la pub en cours.
+      const types = cfg.playerTypes.slice();
+      const clean = await firstClean(
+        types.map((playerType) =>
+          withTimeout(tryCleanBackup(channel, stream, info, playerType), cfg.maxBackupMs || 2500)
+        )
+      );
+      if (clean) {
+        log('source propre trouvée via ' + clean.playerType + ' (' + (Date.now() - started) + ' ms)');
+        return clean;
+      }
+      return null;
+    }
+
+    async function fetchText(url) {
+      try {
+        const response = await deps.fetch(url);
+        if (response.status !== 200) return null;
+        return await response.text();
+      } catch {
+        return null;
+      }
+    }
+
+    function applyStrip(key, url, text) {
+      const strip = stripPlaylist(url, text);
+      if (strip.stripped === 0) return null;
+
+      if (deps.onStrip) {
+        try {
+          deps.onStrip(strip.duration);
+        } catch {
+          /* ignore */
+        }
+      }
+
+      const last = stripLogAt[key] || 0;
+      if (Date.now() - last > 15000) {
+        stripLogAt[key] = Date.now();
+        log(
+          'pub remplacée par un écran noir (' +
+            strip.stripped +
+            ' segment(s)' +
+            (strip.duration ? ', ' + Math.round(strip.duration) + ' s' : '') +
+            ')'
+        );
+      }
+      return strip.text;
+    }
+
+    async function processVariant(url, text) {
+      const info = variantIndex[url] || variantIndex[url.split('?')[0]];
+      if (!info) return text;
+      if (!hasAds(text)) {
+        const cleanKey = info.channel + '|' + info.resolution;
+        delete searchAttempts[cleanKey];
+        delete failCache[cleanKey];
+        return text;
+      }
+
+      const stream = streams[info.channel];
+      if (!stream) return text;
+
+      const key = info.channel + '|' + info.resolution;
+      const nowDetect = Date.now();
+      if (nowDetect - (detectLogAt[key] || 0) > 10000) {
+        detectLogAt[key] = nowDetect;
+        log('pub détectée (' + info.channel + ', ' + info.resolution + ')');
+      }
+
+      // On ne met JAMAIS en cache un manifeste live : chaque poll doit renvoyer
+      // des segments frais, sinon le lecteur se fige au bout du buffer.
+      // On met en cache uniquement l'URL de la session propre ; son horodatage
+      // est rafraichi a chaque poll tant qu'elle reste propre.
+      const cached = sourceCache[key];
+      if (cached && Date.now() - cached.at < 10000) {
+        const freshText = await fetchText(cached.variantUrl);
+        if (freshText && !hasAds(freshText)) {
+          cached.at = Date.now();
+          return freshText;
+        }
+        delete sourceCache[key];
+      }
+
+      // failCache contient l'instant AVANT lequel il ne faut pas relancer de
+      // recherche. Pendant ce delai, on se contente du strip.
+      const retryAt = failCache[key] || 0;
+      if (Date.now() < retryAt) {
+        const stripped = cfg.stripAds ? applyStrip(key, url, text) : null;
+        return stripped || text;
+      }
+
+      const rollKind = adRollKind(text);
+
+      if (cfg.variantSubstitution === false) {
+        failCache[key] = Date.now() + 5000;
+        const stripped = cfg.stripAds ? applyStrip(key, url, text) : null;
+        if (stripped) return stripped;
+        log('pub laissée (son coupé par main.js)');
+        return text;
+      }
+
+      // Une pub (pre-roll comme mid-roll) est attachee a la SESSION en cours,
+      // pas au flux : une session fraiche lors d'un mid-roll est propre (verifie
+      // en direct). On cherche donc toujours une session propre, y compris
+      // pendant un mid-roll de 180 s.
+      const searchStart = Date.now();
+      const backup = await getCleanBackup(info.channel, stream, info);
+      if (backup) {
+        delete searchAttempts[key];
+        delete failCache[key];
+        sourceCache[key] = {
+          variantUrl: backup.variantUrl,
+          playerType: backup.playerType,
+          at: Date.now()
+        };
+        log(
+          'pub contournée via ' +
+            backup.playerType +
+            ' (' +
+            info.resolution +
+            (rollKind === 'midroll' ? ', mid-roll' : '') +
+            ')'
+        );
+        return backup.text;
+      }
+
+      // Echec : on retente vite au debut, puis on espace pour ne pas marteler.
+      const attempts = (searchAttempts[key] || 0) + 1;
+      searchAttempts[key] = attempts;
+      const cooldown = attempts <= 2 ? 3000 : 8000;
+      failCache[key] = Date.now() + cooldown;
+
+      if (cfg.stripAds) {
+        const stripped = applyStrip(key, url, text);
+        if (stripped) return stripped;
+      }
+
+      log(
+        'aucune source propre : pub laissée (son coupé par main.js, ' +
+          (Date.now() - searchStart) +
+          ' ms)'
+      );
+      return text;
+    }
+
+    function looksLikePlaylist(url) {
+      if (typeof url !== 'string') return false;
+      const clean = url.trim();
+      if (clean.includes('/channel/hls/') && !clean.includes('picture-by-picture')) return true;
+      return clean.split('?')[0].endsWith('.m3u8');
+    }
+
+    function cloneWithText(text, original) {
+      const headers = new Headers();
+      let type = null;
+      try {
+        type = original && original.headers ? original.headers.get('content-type') : null;
+      } catch {
+        type = null;
+      }
+      headers.set('content-type', type || 'application/vnd.apple.mpegurl');
+      return new Response(text, { status: 200, headers });
+    }
+
+    async function handle(url) {
+      const clean = String(url || '').trim();
+      if (!clean) return null;
+
+      try {
+        if (clean.includes('/channel/hls/') && !clean.includes('picture-by-picture')) {
+          const parsed = new URL(clean);
+          const match = parsed.pathname.match(/\/([^/]+)\.m3u8$/);
+          if (!match) return null;
+          const channel = match[1];
+          parsed.searchParams.delete('parent_domains');
+          const entry = streams[channel] || (streams[channel] = { usherParams: '', apiV2: false });
+          entry.usherParams = parsed.search;
+          entry.apiV2 = parsed.pathname.includes('/api/v2/');
+
+          // Substitution au niveau du manifeste racine : le lecteur ne voit
+          // qu'une seule session (la propre), donc plus de melange de variantes
+          // entre deux sessions, qui provoquait l'erreur 4000 du lecteur.
+          if (cfg.encodingsSubstitution !== false) {
+            // Le manifeste d'origine est recupere en parallele pour connaitre
+            // la qualite source maximale et refuser une session bridee (360p).
+            const originalPromise = deps.fetch(parsed.toString());
+            const originalTextPromise = originalPromise
+              .then((r) => (r && r.status === 200 ? r.clone().text() : null))
+              .catch(() => null);
+            const cleanEnc = await getCleanEncodings(channel, entry, originalTextPromise);
+            if (cleanEnc) {
+              processEncodings(channel, cleanEnc.text);
+              entry.sourceType = cleanEnc.playerType;
+              return cloneWithText(cleanEnc.text, null);
+            }
+            const response = await originalPromise;
+            if (response.status !== 200) return response;
+            const text = (await originalTextPromise) || '';
+            processEncodings(channel, text);
+            log('encodings capturés (' + channel + ')');
+            return response;
+          }
+
+          const response = await deps.fetch(parsed.toString());
+          if (response.status !== 200) return response;
+          const text = await response.clone().text();
+          processEncodings(channel, text);
+          log('encodings capturés (' + channel + ')');
+          return response;
+        }
+
+        const noQuery = clean.split('?')[0];
+        if (noQuery.endsWith('.m3u8') && (variantIndex[clean] || variantIndex[noQuery])) {
+          const response = await deps.fetch(clean);
+          if (response.status !== 200) return response;
+          const text = await response.clone().text();
+          const replaced = await processVariant(clean, text);
+          if (replaced === text) return response;
+          return cloneWithText(replaced, response);
+        }
+      } catch (err) {
+        log('erreur moteur : ' + (err && err.message));
+      }
+
+      return null;
+    }
+
+    return { handle, looksLikePlaylist, isAdSegment, adFiller };
+  }
+
+  /* ================================================================== */
+  /* BOOTSTRAP WORKER (sérialisé dans le blob)                           */
+  /* ================================================================== */
+  function workerBootstrap(cfg, engineFactory) {
+    'use strict';
+
+    const realFetch = self.fetch.bind(self);
+    const pendingGql = new Map();
+    const log = function () {
+      const line = [].slice.call(arguments).join(' ');
+      try {
+        console.log('[Twitch Clean]', line);
+      } catch {}
+      try {
+        self.postMessage({ __twabLog: line });
+      } catch {}
+    };
+
+    self.addEventListener('message', (event) => {
+      const data = event.data;
+      if (!data || !data.__twabGqlResult) return;
+      const resolve = pendingGql.get(data.__twabGqlResult.id);
+      if (resolve) {
+        pendingGql.delete(data.__twabGqlResult.id);
+        resolve(data.__twabGqlResult);
+      }
+    });
+
+    function gql(channel, playerType, anonymous) {
+      return new Promise((resolve) => {
+        const id = Math.random().toString(36).slice(2);
+        pendingGql.set(id, resolve);
+        try {
+          self.postMessage({ __twabGql: { id, channel, playerType, anonymous: anonymous === true } });
+        } catch {
+          pendingGql.delete(id);
+          resolve(null);
+          return;
+        }
+        setTimeout(() => {
+          if (pendingGql.delete(id)) resolve(null);
+        }, 1500);
+      });
+    }
+
+    const engine = engineFactory(cfg, { fetch: realFetch, gql, log });
+
+    self.fetch = function (url, init) {
+      if (typeof url === 'string') {
+        if (engine.isAdSegment(url)) {
+          const filler = engine.adFiller();
+          if (filler) return Promise.resolve(filler);
+        }
+        if (engine.looksLikePlaylist(url)) {
+          return engine
+            .handle(url)
+            .then((response) => response || realFetch(url, init))
+            .catch(() => realFetch(url, init));
+        }
+      }
+      return realFetch(url, init);
+    };
+
+    log('worker vidéo intercepté (mode agressif)');
+  }
+
+  /* ================================================================== */
+  /* THREAD PRINCIPAL : capture du hash GQL + moteur page                 */
+  /* ================================================================== */
+
+  function isVaftDisabled() {
+    return document.documentElement.hasAttribute(VAFT_OFF_ATTR);
+  }
+
+  const STRIP_OFF_ATTR = 'data-twab-strip-off';
+
+  function isStripDisabled() {
+    return document.documentElement.hasAttribute(STRIP_OFF_ATTR);
+  }
+
+  const nativeFetch = window.fetch.bind(window);
+  const state = {
+    hash: CFG.hashFallback,
+    headers: { 'client-id': CFG.clientId },
+    deviceId: null
+  };
+
+  function randomId(length) {
+    const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
+    let out = '';
+    for (let i = 0; i < length; i++) out += chars.charAt(Math.floor(Math.random() * chars.length));
+    return out;
+  }
+
+  function inspectGql(bodyText, headers) {
+    if (!bodyText || bodyText.indexOf('PlaybackAccessToken') === -1) return;
+    let body;
+    try {
+      body = JSON.parse(bodyText);
+    } catch {
+      return;
+    }
+    if (!body || body.operationName !== 'PlaybackAccessToken') return;
+
+    const hash =
+      body.extensions &&
+      body.extensions.persistedQuery &&
+      body.extensions.persistedQuery.sha256Hash;
+    if (hash) state.hash = hash;
+
+    const keep = ['client-id', 'authorization', 'client-integrity', 'client-version', 'client-session-id', 'x-device-id'];
+    for (const name of keep) {
+      let value = null;
+      try {
+        value = headers.get(name);
+      } catch {
+        value = null;
+      }
+      if (value) state.headers[name] = value;
+    }
+    LOG('headers GQL capturés (' + Object.keys(state.headers).join(', ') + ')');
+  }
+
+  async function mainGql(channel, playerType, anonymous) {
+    if (!state.deviceId) state.deviceId = randomId(32);
+
+    const headers = {
+      'content-type': 'application/json',
+      'client-id': state.headers['client-id'] || CFG.clientId,
+      'x-device-id': state.deviceId
+    };
+
+    if (!anonymous) {
+      // On garde client-id / client-version / x-device-id, mais pas
+      // authorization ni client-integrity : rejoues hors de leur requete
+      // d'origine, ils declenchent des pubs ciblees ou un HTTP 403.
+      for (const name of Object.keys(state.headers)) {
+        if (name === 'authorization' || name === 'client-integrity') continue;
+        headers[name] = state.headers[name];
+      }
+    }
+
+    const body = {
+      operationName: 'PlaybackAccessToken',
+      variables: {
+        isLive: true,
+        login: channel,
+        isVod: false,
+        vodID: '',
+        playerType,
+        platform: playerType === 'autoplay' ? 'android' : 'web'
+      },
+      extensions: {
+        persistedQuery: { version: 1, sha256Hash: state.hash }
+      }
+    };
+
+    try {
+      const response = await nativeFetch('https://gql.twitch.tv/gql', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(1500) : undefined
+      });
+      const text = await response.text();
+      return { status: response.status, body: text };
+    } catch (err) {
+      return { status: 0, body: String(err && err.message) };
+    }
+  }
+
+  const pageEngine = createEngine(CFG, { fetch: nativeFetch, gql: mainGql, log: LOG, onStrip: markStrip });
+
+  let stripTimer = null;
+
+  function markStrip(seconds) {
+    try {
+      const rootEl = document.documentElement;
+      if (!rootEl) return;
+      const until = Date.now() + (seconds || 30) * 1000;
+      rootEl.setAttribute('data-twab-strip-until', String(until));
+      if (stripTimer) clearTimeout(stripTimer);
+      stripTimer = setTimeout(() => {
+        rootEl.removeAttribute('data-twab-strip-until');
+      }, (seconds || 30) * 1000 + 2000);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  window.fetch = function (input, init) {
+    if (isVaftDisabled()) return nativeFetch.apply(this, arguments);
+    try {
+      const url =
+        typeof input === 'string' ? input : input && typeof input.url === 'string' ? input.url : '';
+
+      CFG.stripAds = !isStripDisabled();
+
+      if (url && pageEngine.isAdSegment(url)) {
+        const filler = pageEngine.adFiller();
+        if (filler) return Promise.resolve(filler);
+      }
+
+      if (url.includes('gql.twitch.tv/gql')) {
+        const headers = new Headers(
+          (init && init.headers) || (input instanceof Request ? input.headers : undefined)
+        );
+        if (init && typeof init.body === 'string') {
+          inspectGql(init.body, headers);
+        } else if (input instanceof Request) {
+          input
+            .clone()
+            .text()
+            .then((text) => inspectGql(text, headers))
+            .catch(() => {});
+        }
+      }
+
+      if (pageEngine.looksLikePlaylist(url)) {
+        return pageEngine
+          .handle(url)
+          .then((response) => response || nativeFetch.apply(this, arguments))
+          .catch(() => nativeFetch.apply(this, arguments));
+      }
+    } catch {
+      /* ne jamais casser la page */
+    }
+
+    return nativeFetch.apply(this, arguments);
+  };
+
+  /* ================================================================== */
+  /* REMPLACEMENT DE window.Worker                                       */
+  /* ================================================================== */
+
+  function readBlobSync(blobUrl) {
+    try {
+      const request = new XMLHttpRequest();
+      request.open('GET', blobUrl, false);
+      request.overrideMimeType('text/javascript');
+      request.send();
+      if (request.status === 200 || request.responseText) return request.responseText;
+    } catch {
+      /* ignore */
+    }
+    return null;
+  }
+
+  function installWorkerHook() {
+    const BaseWorker = window.Worker;
+    if (!BaseWorker) return;
+
+    const blobUrls = [];
+    window.addEventListener('pagehide', () => {
+      for (const url of blobUrls) {
+        try {
+          URL.revokeObjectURL(url);
+        } catch {}
+      }
+      blobUrls.length = 0;
+    });
+
+    const WrappedWorker = class Worker extends BaseWorker {
+      constructor(url, options) {
+        let isTwitchWorker = false;
+        try {
+          isTwitchWorker = new URL(url).origin.endsWith('.twitch.tv');
+        } catch {
+          isTwitchWorker = false;
+        }
+
+        if (!isTwitchWorker) {
+          super(url, options);
+          return;
+        }
+
+        if (isVaftDisabled()) {
+          LOG('worker Twitch laissé intact (mode agressif désactivé)');
+          super(url, options);
+          return;
+        }
+
+        const originalJs = readBlobSync(url);
+        if (!originalJs) {
+          LOG('worker Twitch détecté mais script illisible → non intercepté');
+          super(url, options);
+          return;
+        }
+
+        let blobUrl;
+        try {
+          const workerCfg = Object.assign({}, CFG, { stripAds: !isStripDisabled() });
+          const source =
+            'const __engineFactory = ' +
+            createEngine.toString() +
+            ';\n(' +
+            workerBootstrap.toString() +
+            ')(' +
+            JSON.stringify(workerCfg) +
+            ', __engineFactory);\n;\n' +
+            originalJs;
+          blobUrl = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }));
+          blobUrls.push(blobUrl);
+        } catch (err) {
+          LOG('construction du worker impossible : ' + (err && err.message));
+          super(url, options);
+          return;
+        }
+
+        super(blobUrl, options);
+
+        this.addEventListener('message', async (event) => {
+          const data = event.data;
+          if (data && data.__twabLog) {
+            LOG('[worker] ' + data.__twabLog);
+            return;
+          }
+          if (!data || !data.__twabGql) return;
+          const result = await mainGql(
+            data.__twabGql.channel,
+            data.__twabGql.playerType,
+            data.__twabGql.anonymous
+          );
+          try {
+            this.postMessage({
+              __twabGqlResult: { id: data.__twabGql.id, status: result.status, body: result.body }
+            });
+          } catch {}
+        });
+      }
+    };
+
+    try {
+      window.Worker = WrappedWorker;
+      LOG('hook window.Worker installé');
+    } catch (err) {
+      LOG('hook window.Worker impossible : ' + (err && err.message));
+    }
+  }
+
+  installWorkerHook();
+  LOG('moteur SSAI prêt (mode agressif)');
+})();

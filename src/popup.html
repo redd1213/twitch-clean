@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="fr">
+  <head>
+    <meta charset="utf-8" />
+    <title>Twitch Clean</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header class="head">
+      <span class="logo" aria-hidden="true"></span>
+      <div>
+        <h1>Twitch Clean</h1>
+        <p class="sub">Bloqueur de pubs Twitch</p>
+      </div>
+    </header>
+
+    <label class="switch">
+      <span class="switch-label">
+        <strong>Activer le bloqueur</strong>
+        <small id="status">Protection active</small>
+      </span>
+      <input id="enabled" type="checkbox" checked />
+      <span class="slider" aria-hidden="true"></span>
+    </label>
+
+    <label class="switch">
+      <span class="switch-label">
+        <strong>Contournement SSAI</strong>
+        <small id="vaft-status">Expérimental · actif</small>
+      </span>
+      <input id="aggressive" type="checkbox" checked />
+      <span class="slider" aria-hidden="true"></span>
+    </label>
+
+    <label class="switch">
+      <span class="switch-label">
+        <strong>Écran noir sur les pubs restantes</strong>
+        <small id="strip-status">Expérimental · actif</small>
+      </span>
+      <input id="strip" type="checkbox" checked />
+      <span class="slider" aria-hidden="true"></span>
+    </label>
+
+    <div class="stat">
+      <span class="stat-value" id="count">0</span>
+      <span class="stat-label">pub(s) traitée(s) sur cet onglet</span>
+    </div>
+
+    <a class="btn" href="https://www.twitch.tv/" target="_blank" rel="noreferrer">Ouvrir Twitch</a>
+
+    <p class="note">
+      Le contournement SSAI remplace le flux publicitaire par une source propre
+      quand Twitch en expose une. Sur les pubs « collées » à toutes les qualités,
+      l'option <strong>Écran noir</strong> substitue les segments pub par un
+      filler muet. Si la lecture devient instable, désactive ces deux options :
+      le blocage réseau et les Boucliers Brave restent actifs.
+    </p>
+
+    <div class="diag">
+      <div class="diag-head">
+        <span>Diagnostic</span>
+        <button id="copy-logs" class="mini" type="button">Copier</button>
+      </div>
+      <p id="script-status" class="diag-status">Vérification des scripts…</p>
+      <button id="repair" class="mini repair" type="button" hidden>Injecter sur cet onglet</button>
+      <pre id="logs">Aucun journal pour l'instant.</pre>
+    </div>
+
+    <script src="popup.js"></script>
+  </body>
+</html>
