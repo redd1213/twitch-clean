@@ -2,22 +2,20 @@
 
 Extension **Brave / Chrome / Edge** (non empaquetée) qui bloque les pubs et traqueurs liés à Twitch, coupe le son pendant les écrans publicitaires et contourne les pubs SSAI quand une source propre est disponible.
 
-> Extension locale et gratuite, non publiée sur un store. Aucune donnée n'est envoyée : tout reste dans le navigateur.
+> Extension locale et gratuite, non publiée sur un store. Aucune donnée n'est envoyée.
 
-## Installation
+## Installation (une seule fois)
 
-1. Télécharge la dernière version : [twitch-clean.zip](https://github.com/redd1213/twitch-clean/releases/latest/download/twitch-clean.zip)
-2. Décompresse le ZIP dans un dossier fixe (ex. `Documents\TwitchClean`). Ne le supprime pas ensuite.
+1. Télécharge **[Twitch-Clean.bat](https://github.com/redd1213/twitch-clean/releases/latest/download/Twitch-Clean.bat)** (ou le [ZIP complet](https://github.com/redd1213/twitch-clean/releases/latest/download/twitch-clean.zip)).
+2. Double-clique sur `Twitch-Clean.bat` : il télécharge la dernière version dans `%LOCALAPPDATA%\TwitchClean` et ouvre le dossier.
 3. Ouvre `brave://extensions` (ou `chrome://extensions` / `edge://extensions`).
 4. Active le **Mode développeur** (en haut à droite).
-5. Clique **Charger l'extension non empaquetée** et choisis le dossier décompressé (celui qui contient `manifest.json`).
+5. Clique **Charger l'extension non empaquetée** et choisis le dossier `%LOCALAPPDATA%\TwitchClean`.
 6. Va sur [twitch.tv](https://www.twitch.tv/) et recharge la page (F5).
 
-## Mise à jour
+## Mise à jour (un seul double-clic)
 
-1. Re-télécharge le ZIP via le **même lien** ci-dessus.
-2. Décompresse-le et remplace les fichiers de ton dossier (ou charge le nouveau dossier).
-3. Dans `brave://extensions`, clique **Actualiser** sur la carte Twitch Clean, puis F5 sur Twitch.
+Double-clique sur **Twitch-Clean.bat** : il télécharge la dernière version et remplace les fichiers. L'extension se recharge d'elle-même à la prochaine page Twitch (sinon clique **Actualiser** dans `brave://extensions` puis F5).
 
 ## Options (popup de l'extension)
 
