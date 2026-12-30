@@ -1,0 +1,62 @@
+[
+  {
+    "id": 1,
+    "priority": 2,
+    "action": { "type": "block" },
+    "condition": {
+      "requestDomains": ["amazon-adsystem.com"],
+      "initiatorDomains": ["twitch.tv"],
+      "resourceTypes": ["script", "image", "xmlhttprequest", "sub_frame", "media", "ping", "other"]
+    }
+  },
+  {
+    "id": 2,
+    "priority": 2,
+    "action": { "type": "block" },
+    "condition": {
+      "requestDomains": ["doubleclick.net", "googlesyndication.com", "googleadservices.com"],
+      "initiatorDomains": ["twitch.tv"],
+      "resourceTypes": ["script", "image", "xmlhttprequest", "sub_frame", "media", "ping", "other"]
+    }
+  },
+  {
+    "id": 3,
+    "priority": 2,
+    "action": { "type": "block" },
+    "condition": {
+      "requestDomains": ["scorecardresearch.com", "moatads.com", "adsrvr.org", "criteo.com"],
+      "initiatorDomains": ["twitch.tv"],
+      "resourceTypes": ["script", "image", "xmlhttprequest", "sub_frame", "media", "ping", "other"]
+    }
+  },
+  {
+    "id": 4,
+    "priority": 2,
+    "action": { "type": "block" },
+    "condition": {
+      "requestDomains": ["taboola.com", "outbrain.com", "adnxs.com", "rubiconproject.com", "pubmatic.com"],
+      "initiatorDomains": ["twitch.tv"],
+      "resourceTypes": ["script", "image", "xmlhttprequest", "sub_frame", "media", "ping", "other"]
+    }
+  },
+  {
+    "id": 5,
+    "priority": 3,
+    "action": { "type": "block" },
+    "condition": {
+      "urlFilter": "/api/ads",
+      "initiatorDomains": ["twitch.tv"],
+      "resourceTypes": ["xmlhttprequest", "script", "other"]
+    }
+  },
+  {
+    "id": 6,
+    "priority": 3,
+    "action": { "type": "block" },
+    "condition": {
+      "urlFilter": "ads-manager",
+      "initiatorDomains": ["twitch.tv"],
+      "resourceTypes": ["xmlhttprequest", "script", "image", "other"]
+    }
+  }
+]
