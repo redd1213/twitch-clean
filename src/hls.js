@@ -319,8 +319,8 @@
       }
     }
 
-    // Qualite maximale (surface en pixels) proposee par un manifeste racine.
-    function maxResolutionArea(encodings) {
+    // Hauteur maximale (en pixels) proposee par un manifeste racine.
+    function maxResolutionHeight(encodings) {
       if (!encodings) return 0;
       let best = 0;
       const lines = encodings.split(/\r?\n/);
@@ -329,8 +329,8 @@
         const attrs = parseAttributes(lines[i].slice(lines[i].indexOf(':') + 1));
         const m = /^(\d+)x(\d+)$/.exec(attrs.RESOLUTION || '');
         if (!m) continue;
-        const area = Number(m[1]) * Number(m[2]);
-        if (area > best) best = area;
+        const h = Number(m[2]);
+        if (h > best) best = h;
       }
       return best;
     }
@@ -421,13 +421,22 @@
         }
 
         // Certains playerTypes (autoplay, picture-by-picture) ne servent que
-        // du 360p/160p. Si on adoptait une telle session au niveau racine, le
-        // lecteur perdrait toute la qualite source. On exige donc que la
-        // session propre couvre au moins la qualite du manifeste d'origine.
+        // du 360p/160p. D'autres sessions fraiches plafonnent a 1080p quand la
+        // session d'origine est en 1440p. On refuse les sessions bridees en
+        // basse qualite, mais on accepte une session >= 720p (ou >= qualite
+        // d'origine si le flux est plus petit).
         const originalText = originalTextPromise ? await originalTextPromise : null;
-        const originalArea = maxResolutionArea(originalText);
-        if (originalArea > 0 && maxResolutionArea(text) < originalArea) {
-          log(playerType + ' : qualite insuffisante (pas la source)');
+        const originalHeight = maxResolutionHeight(originalText);
+        const minHeight = originalHeight > 0 ? Math.min(originalHeight, 720) : 0;
+        if (minHeight > 0 && maxResolutionHeight(text) < minHeight) {
+          log(
+            playerType +
+              ' : qualite insuffisante (' +
+              maxResolutionHeight(text) +
+              'p, minimum ' +
+              minHeight +
+              'p)'
+          );
           return null;
         }
 
