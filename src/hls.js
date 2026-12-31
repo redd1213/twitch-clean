@@ -23,10 +23,37 @@
   const CFG = {
     clientId: 'kimne78kx3ncx6brgo4mv6wki5h1ko',
     hashFallback: 'ed230aa1e33e07eebb8928504583da78a5173989fadfb1ac94be06a04f3cdbe9',
-    playerTypes: ['popout', 'embed', 'mobile_web', 'autoplay', 'picture-by-picture', 'site'],
+    // Types de lecteur interroges en parallele. Les types "source" recemment
+    // observes (channel_home_live, dashboard, site-ios, frontpage) sont souvent
+    // propres quand "site" et les autres ont deja un pre-roll/mid-roll.
+    playerTypes: [
+      'channel_home_live',
+      'dashboard',
+      'site',
+      'site-ios',
+      'frontpage',
+      'popout',
+      'embed',
+      'mobile_web',
+      'autoplay',
+      'picture-by-picture'
+    ],
     // Budget maximal consacre a la recherche d'une source propre, pour ne
     // jamais bloquer le demarrage du flux plus de ~2,5 s.
     maxBackupMs: 2500,
+    // Delai avant de relancer une recherche de session propre pendant une pub
+    // (1 s : le lecteur redemande la playlist toutes les ~2 s, on retente donc
+    // a chaque poll pour basculer des qu'une session propre existe).
+    retryCooldownMs: 1000,
+    // Attente maximale d'une source propre sur un poll avant de servir le
+    // repli : la recherche continue en arriere-plan et le poll suivant prend
+    // la session propre si elle est trouvee (evite de bloquer chaque poll 2,5 s).
+    backupSoftMs: 800,
+    // Mode experimental "sauter le mid-roll" : quand la playlist contient un
+    // bloc de segments pub suivi de segments live, on retire le bloc pub et on
+    // augmente MEDIA-SEQUENCE (comme Twitch le fait plus tard). Activable via
+    // le popup (attribut data-twab-skip-midroll).
+    skipMidrollAds: false,
 
     // Substitution des le manifeste racine (encodings). Le lecteur ne voit
     // alors qu'une seule session (la propre) : plus de melange de variantes
@@ -93,12 +120,13 @@
     const sourceCache = Object.create(null);
     const encodingsCache = Object.create(null);
     const failCache = Object.create(null);
-    const searchAttempts = Object.create(null);
+    const pendingSearch = Object.create(null);
     const log = deps.log || function () {};
 
     // Segments publicitaires identifies dans les playlists (methode "strip").
     const adSegments = new Map();
     const stripLogAt = Object.create(null);
+    const skipLogAt = Object.create(null);
     const detectLogAt = Object.create(null);
     let fillerBytes = null;
 
@@ -115,8 +143,22 @@
     }
 
     function hasAds(text) {
-      for (let i = 0; i < cfg.adSignifiers.length; i++) {
-        if (text.indexOf(cfg.adSignifiers[i]) !== -1) return true;
+      // Twitch suffixe chaque segment de direct par ",live" ; un segment pub
+      // porte un titre publicitaire (Amazon|..., DCM|..., nombre...). Les
+      // marqueurs DATERANGE (twitch-stitched-ad, twitch-trigger...) peuvent
+      // rester ~30 s apres la fin d'une pub sur une playlist 100 % live : ils
+      // ne suffisent donc pas a classer la playlist comme publicitaire.
+      const lines = text.split(/\r?\n/);
+      let segments = 0;
+      for (let i = 0; i < lines.length; i++) {
+        if (!lines[i].startsWith('#EXTINF')) continue;
+        segments++;
+        if (!lines[i].includes(',live')) return true;
+      }
+      if (segments === 0) {
+        for (let i = 0; i < cfg.adSignifiers.length; i++) {
+          if (text.indexOf(cfg.adSignifiers[i]) !== -1) return true;
+        }
       }
       return false;
     }
@@ -628,6 +670,141 @@
       return false;
     }
 
+    // Mode experimental "sauter le mid-roll" : retire un bloc de segments pub
+    // situe avant des segments live (structure d'un mid-roll en fin de coupure
+    // ou d'une session dont Twitch garde le bloc pub en tete). La lecture
+    // reprend directement sur le direct, sans ecran noir. Renvoie null si la
+    // playlist ne contient aucun segment live apres le bloc pub (pre-roll pur
+    // ou fenetre 100 % pub) : le repli habituel s'applique alors.
+    function skipAdPod(url, text) {
+      if (typeof text !== 'string' || text.indexOf('#EXTINF') === -1) return null;
+      const lines = text.replace(/\r/g, '').split('\n');
+      const segs = [];
+      let blockStart = -1;
+      for (let i = 0; i < lines.length; i++) {
+        const l = lines[i];
+        if (
+          l.startsWith('#EXT-X-MAP:') ||
+          l.startsWith('#EXT-X-PROGRAM-DATE-TIME') ||
+          (l.startsWith('#EXT-X-DISCONTINUITY') && !l.startsWith('#EXT-X-DISCONTINUITY-SEQUENCE'))
+        ) {
+          if (blockStart === -1) blockStart = i;
+        } else if (l.startsWith('#EXTINF')) {
+          let uri = '';
+          for (let j = i + 1; j < lines.length; j++) {
+            const nxt = lines[j].trim();
+            if (!nxt || nxt.startsWith('#')) continue;
+            uri = nxt;
+            break;
+          }
+          segs.push({
+            start: blockStart === -1 ? i : blockStart,
+            live: l.includes(',live'),
+            secs: parseFloat(l.slice(8)) || 0,
+            uri
+          });
+          blockStart = -1;
+        }
+      }
+      if (!segs.length) return null;
+
+      // On ne garde que le bloc live final (apres un ou plusieurs segments
+      // pub). S'il n'y a pas de segment live en fin de playlist, on ne touche
+      // pas : retirer les pubs laisserait le lecteur sans images.
+      let firstTrailingLive = segs.length;
+      while (firstTrailingLive > 0 && segs[firstTrailingLive - 1].live) firstTrailingLive--;
+      const trailingLive = segs.length - firstTrailingLive;
+      if (firstTrailingLive === 0 || trailingLive === 0) return null;
+      let hasAdBefore = false;
+      for (let k = 0; k < firstTrailingLive; k++) {
+        if (!segs[k].live) hasAdBefore = true;
+      }
+      if (!hasAdBefore) return null;
+
+      const seqMatch = text.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/);
+      if (!seqMatch) return null;
+      const dropped = firstTrailingLive;
+      let droppedSecs = 0;
+      for (let k = 0; k < dropped; k++) {
+        droppedSecs += segs[k].secs;
+        if (!segs[k].live && segs[k].uri) {
+          adSegments.set(resolveSegment(segs[k].uri, url), Date.now());
+          adSegments.set(segs[k].uri, Date.now());
+        }
+      }
+
+      const keepFrom = segs[firstTrailingLive].start;
+      const firstSegLine = segs[0].start;
+      const out = [];
+      for (let i = 0; i < lines.length; i++) {
+        const l = lines[i];
+        if (i < firstSegLine) {
+          if (l.startsWith('#EXT-X-MEDIA-SEQUENCE:')) {
+            out.push('#EXT-X-MEDIA-SEQUENCE:' + (Number(seqMatch[1]) + dropped));
+            continue;
+          }
+          if (l.startsWith('#EXT-X-TWITCH-ELAPSED-SECS:')) {
+            const elapsed = parseFloat(l.slice(27));
+            out.push(
+              Number.isFinite(elapsed)
+                ? '#EXT-X-TWITCH-ELAPSED-SECS:' + (elapsed + droppedSecs).toFixed(3)
+                : l
+            );
+            continue;
+          }
+          if (l.startsWith('#EXT-X-START:')) continue;
+          if (
+            l.startsWith('#EXT-X-DATERANGE') &&
+            /CLASS="twitch-(stitched-ad|ad-quartile|maf-ad)"/.test(l)
+          ) {
+            continue;
+          }
+          if (
+            l.startsWith('#EXT-X-DATERANGE') &&
+            l.includes('CLASS="twitch-stream-source"') &&
+            !l.includes('STREAM-SOURCE="live"')
+          ) {
+            continue;
+          }
+          out.push(l);
+        } else if (i < keepFrom) {
+          // Bloc pub retire : on conserve le retour au direct s'il y figure.
+          if (l.startsWith('#EXT-X-DATERANGE') && l.includes('STREAM-SOURCE="live"')) out.push(l);
+        } else {
+          if (l.startsWith('#EXT-X-DISCONTINUITY') || l.startsWith('#EXT-X-TWITCH-LIVE-SEQUENCE')) {
+            continue;
+          }
+          if (l.startsWith('#EXT-X-TWITCH-PREFETCH:')) continue;
+          out.push(l);
+        }
+      }
+      return {
+        text: out.join('\n'),
+        dropped,
+        fromSeq: Number(seqMatch[1]),
+        toSeq: Number(seqMatch[1]) + dropped
+      };
+    }
+
+    function applySkip(key, url, text) {
+      const skip = skipAdPod(url, text);
+      if (!skip) return null;
+      const last = skipLogAt[key] || 0;
+      if (Date.now() - last > 15000) {
+        skipLogAt[key] = Date.now();
+        log(
+          'pub sautée : bloc de ' +
+            skip.dropped +
+            ' segment(s) retiré (MEDIA-SEQUENCE ' +
+            skip.fromSeq +
+            ' -> ' +
+            skip.toSeq +
+            ')'
+        );
+      }
+      return skip.text;
+    }
+
     function applyStrip(key, url, text) {
       // Playlist 100 % pub (pre-roll avant le direct) : remplacer tous les
       // segments par le filler ne laisse aucune image au lecteur, qui reste
@@ -664,7 +841,6 @@
       if (!info) return text;
       if (!hasAds(text)) {
         const cleanKey = info.channel + '|' + info.resolution;
-        delete searchAttempts[cleanKey];
         delete failCache[cleanKey];
         return text;
       }
@@ -693,20 +869,34 @@
         delete sourceCache[key];
       }
 
+      // Repli quand aucune session propre n'est disponible : d'abord le saut
+      // de pod (mode experimental), sinon le strip (filler muet / ecran noir).
+      const fallbackAds = () => {
+        if (cfg.skipMidrollAds) {
+          const skipped = applySkip(key, url, text);
+          if (skipped) return skipped;
+        }
+        if (cfg.stripAds) {
+          const stripped = applyStrip(key, url, text);
+          if (stripped) return stripped;
+        }
+        return null;
+      };
+
       // failCache contient l'instant AVANT lequel il ne faut pas relancer de
-      // recherche. Pendant ce delai, on se contente du strip.
+      // recherche. Pendant ce delai, on se contente du repli.
       const retryAt = failCache[key] || 0;
       if (Date.now() < retryAt) {
-        const stripped = cfg.stripAds ? applyStrip(key, url, text) : null;
-        return stripped || text;
+        const handled = fallbackAds();
+        return handled || text;
       }
 
       const rollKind = adRollKind(text);
 
       if (cfg.variantSubstitution === false) {
         failCache[key] = Date.now() + 5000;
-        const stripped = cfg.stripAds ? applyStrip(key, url, text) : null;
-        if (stripped) return stripped;
+        const handled = fallbackAds();
+        if (handled) return handled;
         log('pub laissée (son coupé par main.js)');
         return text;
       }
@@ -716,9 +906,29 @@
       // en direct). On cherche donc toujours une session propre, y compris
       // pendant un mid-roll de 180 s.
       const searchStart = Date.now();
-      const backup = await getCleanBackup(info.channel, stream, info);
+      let searchPromise = pendingSearch[key];
+      if (!searchPromise) {
+        searchPromise = getCleanBackup(info.channel, stream, info).then((result) => {
+          if (result) {
+            delete failCache[key];
+            sourceCache[key] = {
+              variantUrl: result.variantUrl,
+              playerType: result.playerType,
+              at: Date.now()
+            };
+          }
+          if (pendingSearch[key] === searchPromise) delete pendingSearch[key];
+          return result;
+        });
+        pendingSearch[key] = searchPromise;
+      }
+      const softMs =
+        cfg.backupSoftMs === undefined ? 800 : Math.max(0, cfg.backupSoftMs);
+      const backup = await Promise.race([
+        searchPromise,
+        new Promise((resolve) => setTimeout(() => resolve(null), softMs))
+      ]);
       if (backup) {
-        delete searchAttempts[key];
         delete failCache[key];
         sourceCache[key] = {
           variantUrl: backup.variantUrl,
@@ -736,16 +946,15 @@
         return backup.text;
       }
 
-      // Echec : on retente vite au debut, puis on espace pour ne pas marteler.
-      const attempts = (searchAttempts[key] || 0) + 1;
-      searchAttempts[key] = attempts;
-      const cooldown = attempts <= 2 ? 3000 : 8000;
+      // Echec : on retente toutes les ~1 s pendant la pub pour basculer des
+      // qu'une session propre apparait (le lecteur redemande la playlist a
+      // chaque poll). cfg.retryCooldownMs est configurable (tests).
+      const cooldown =
+        cfg.retryCooldownMs === undefined ? 1000 : Math.max(0, cfg.retryCooldownMs);
       failCache[key] = Date.now() + cooldown;
 
-      if (cfg.stripAds) {
-        const stripped = applyStrip(key, url, text);
-        if (stripped) return stripped;
-      }
+      const handled = fallbackAds();
+      if (handled) return handled;
 
       log(
         'aucune source propre : pub laissée (son coupé par main.js, ' +
@@ -928,9 +1137,14 @@
   }
 
   const STRIP_OFF_ATTR = 'data-twab-strip-off';
+  const SKIP_MIDROLL_ATTR = 'data-twab-skip-midroll';
 
   function isStripDisabled() {
     return document.documentElement.hasAttribute(STRIP_OFF_ATTR);
+  }
+
+  function isSkipMidrollEnabled() {
+    return document.documentElement.hasAttribute(SKIP_MIDROLL_ATTR);
   }
 
   const nativeFetch = window.fetch.bind(window);
@@ -995,6 +1209,11 @@
       }
     }
 
+    // "site-ios" est le playerType "site" demande avec platform "ios" (vu
+    // propre sur des flux ou "site" web a un pre-roll).
+    const gqlPlayerType = playerType === 'site-ios' ? 'site' : playerType;
+    const platform =
+      playerType === 'autoplay' ? 'android' : playerType === 'site-ios' ? 'ios' : 'web';
     const body = {
       operationName: 'PlaybackAccessToken',
       variables: {
@@ -1002,8 +1221,8 @@
         login: channel,
         isVod: false,
         vodID: '',
-        playerType,
-        platform: playerType === 'autoplay' ? 'android' : 'web'
+        playerType: gqlPlayerType,
+        platform
       },
       extensions: {
         persistedQuery: { version: 1, sha256Hash: state.hash }
@@ -1050,6 +1269,7 @@
         typeof input === 'string' ? input : input && typeof input.url === 'string' ? input.url : '';
 
       CFG.stripAds = !isStripDisabled();
+      CFG.skipMidrollAds = isSkipMidrollEnabled();
 
       if (url && pageEngine.isAdSegment(url)) {
         const filler = pageEngine.adFiller();
@@ -1144,7 +1364,10 @@
 
         let blobUrl;
         try {
-          const workerCfg = Object.assign({}, CFG, { stripAds: !isStripDisabled() });
+          const workerCfg = Object.assign({}, CFG, {
+            stripAds: !isStripDisabled(),
+            skipMidrollAds: isSkipMidrollEnabled()
+          });
           const source =
             'const __engineFactory = ' +
             createEngine.toString() +

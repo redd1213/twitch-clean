@@ -1,9 +1,11 @@
 const toggle = document.getElementById('enabled');
 const aggressive = document.getElementById('aggressive');
 const stripToggle = document.getElementById('strip');
+const skipToggle = document.getElementById('skip-midroll');
 const statusEl = document.getElementById('status');
 const vaftStatusEl = document.getElementById('vaft-status');
 const stripStatusEl = document.getElementById('strip-status');
+const skipStatusEl = document.getElementById('skip-status');
 const countEl = document.getElementById('count');
 const logsEl = document.getElementById('logs');
 const copyBtn = document.getElementById('copy-logs');
@@ -26,6 +28,11 @@ function renderVaft(active) {
 function renderStrip(active) {
   stripStatusEl.textContent = active ? 'Expérimental · actif' : 'Expérimental · désactivé';
   stripStatusEl.style.color = active ? '' : '#ff8a8a';
+}
+
+function renderSkip(active) {
+  skipStatusEl.textContent = active ? 'Expérimental · actif' : 'Expérimental · désactivé';
+  skipStatusEl.style.color = active ? '' : '#ff8a8a';
 }
 
 function renderLogs(value) {
@@ -108,14 +115,17 @@ async function init() {
     enabled: true,
     aggressive: true,
     strip: true,
+    skipMidroll: false,
     logs: []
   });
   toggle.checked = stored.enabled !== false;
   aggressive.checked = stored.aggressive !== false;
   stripToggle.checked = stored.strip !== false;
+  skipToggle.checked = stored.skipMidroll === true;
   renderStatus(toggle.checked);
   renderVaft(aggressive.checked);
   renderStrip(stripToggle.checked);
+  renderSkip(skipToggle.checked);
   renderLogs(stored.logs);
 
   try {
@@ -160,6 +170,11 @@ aggressive.addEventListener('change', async () => {
 stripToggle.addEventListener('change', async () => {
   await chrome.storage.local.set({ strip: stripToggle.checked });
   renderStrip(stripToggle.checked);
+});
+
+skipToggle.addEventListener('change', async () => {
+  await chrome.storage.local.set({ skipMidroll: skipToggle.checked });
+  renderSkip(skipToggle.checked);
 });
 
 repairBtn.addEventListener('click', repair);

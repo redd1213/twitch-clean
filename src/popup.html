@@ -41,6 +41,15 @@
       <span class="slider" aria-hidden="true"></span>
     </label>
 
+    <label class="switch">
+      <span class="switch-label">
+        <strong>Sauter les pubs mid-roll</strong>
+        <small id="skip-status">Expérimental · désactivé</small>
+      </span>
+      <input id="skip-midroll" type="checkbox" />
+      <span class="slider" aria-hidden="true"></span>
+    </label>
+
     <div class="stat">
       <span class="stat-value" id="count">0</span>
       <span class="stat-label">pub(s) traitée(s) sur cet onglet</span>
@@ -52,7 +61,10 @@
       Le contournement SSAI remplace le flux publicitaire par une source propre
       quand Twitch en expose une. Sur les pubs « collées » à toutes les qualités,
       l'option <strong>Écran noir</strong> substitue les segments pub par un
-      filler muet. Si la lecture devient instable, désactive ces deux options :
+      filler muet. L'option <strong>Sauter les pubs mid-roll</strong> retire le
+      bloc pub d'une playlist quand le direct suit : la lecture reprend
+      directement, sans écran noir (expérimental, à désactiver si le flux
+      devient instable). Si la lecture devient instable, désactive ces options :
       le blocage réseau et les Boucliers Brave restent actifs.
     </p>
 

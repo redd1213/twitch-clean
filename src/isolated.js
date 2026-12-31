@@ -7,6 +7,7 @@
   const DISABLED_ATTR = 'data-twab-disabled';
   const VAFT_OFF_ATTR = 'data-twab-vaft-off';
   const STRIP_OFF_ATTR = 'data-twab-strip-off';
+  const SKIP_MIDROLL_ATTR = 'data-twab-skip-midroll';
   const COUNT_ATTR = 'data-twab-count';
 
   let lastCount = 0;
@@ -93,19 +94,28 @@
     let enabled = true;
     let aggressive = true;
     let strip = true;
+    let skipMidroll = false;
     try {
-      const stored = await chrome.storage.local.get({ enabled: true, aggressive: true, strip: true });
+      const stored = await chrome.storage.local.get({
+        enabled: true,
+        aggressive: true,
+        strip: true,
+        skipMidroll: false
+      });
       enabled = stored.enabled !== false;
       aggressive = stored.aggressive !== false;
       strip = stored.strip !== false;
+      skipMidroll = stored.skipMidroll === true;
     } catch {
       enabled = true;
       aggressive = true;
       strip = true;
+      skipMidroll = false;
     }
     root.toggleAttribute(DISABLED_ATTR, !enabled);
     root.toggleAttribute(VAFT_OFF_ATTR, !aggressive);
     root.toggleAttribute(STRIP_OFF_ATTR, !strip);
+    root.toggleAttribute(SKIP_MIDROLL_ATTR, skipMidroll);
 
     chrome.storage.onChanged.addListener((changes, area) => {
       if (area !== 'local') return;
@@ -117,6 +127,9 @@
       }
       if (changes.strip) {
         root.toggleAttribute(STRIP_OFF_ATTR, changes.strip.newValue === false);
+      }
+      if (changes.skipMidroll) {
+        root.toggleAttribute(SKIP_MIDROLL_ATTR, changes.skipMidroll.newValue === true);
       }
     });
   }
