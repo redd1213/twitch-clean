@@ -155,7 +155,13 @@
       push(data.line.slice(0, 500));
     });
 
-    push('[Twitch Clean] content script isolé prêt');
+    let extVersion = '';
+    try {
+      extVersion = chrome.runtime.getManifest().version;
+    } catch {
+      extVersion = '';
+    }
+    push('[Twitch Clean] content script isolé prêt' + (extVersion ? ' (v' + extVersion + ')' : ''));
   }
 
   function installPing() {

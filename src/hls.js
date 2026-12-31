@@ -429,16 +429,12 @@
         const originalText = originalTextPromise ? await originalTextPromise : null;
         const originalHeight = maxResolutionHeight(originalText);
         const minHeight = originalHeight > 0 ? Math.min(originalHeight, 720) : 0;
-        if (minHeight > 0 && maxResolutionHeight(text) < minHeight) {
-          log(
-            playerType +
-              ' : qualite insuffisante (' +
-              maxResolutionHeight(text) +
-              'p, minimum ' +
-              minHeight +
-              'p)'
-          );
-          return null;
+        const height = maxResolutionHeight(text);
+        // Session bridee (360p) : signalee "low", elle ne sera utilisee qu'en
+        // dernier recours si aucune session propre >= minHeight n'est trouvee.
+        const low = minHeight > 0 && height < minHeight;
+        if (low) {
+          log(playerType + ' : qualite insuffisante (' + height + 'p, minimum ' + minHeight + 'p)');
         }
 
         // Le manifeste racine ne contient jamais de pub : ce sont les variantes
@@ -455,7 +451,7 @@
           }
         }
 
-        return { text, playerType };
+        return { text, playerType, height, low };
       } catch (err) {
         log('encodings ' + playerType + ' : erreur ' + (err && err.message));
         return null;
@@ -470,26 +466,97 @@
       // Sans cache, un 2e appel pouvait retomber sur une session publicitaire
       // et relancer le chargement en boucle (ecran noir permanent).
       const cached = encodingsCache[channel];
-      if (cached && Date.now() - cached.at < (cfg.encodingsCacheMs || 120000)) {
-        log('encodings propres via ' + cached.playerType + ' (cache)');
-        return { text: cached.text, playerType: cached.playerType };
+      if (cached) {
+        // La session de secours (publicitaire) n'est gardee que quelques
+        // secondes : Twitch peut redevenir propre entre deux demandes racine,
+        // on veut donc retenter vite au lieu de rester bloque 2 min dessus.
+        const ttl =
+          cached.clean === false
+            ? cfg.fallbackCacheMs === undefined
+              ? 5000
+              : cfg.fallbackCacheMs
+            : cfg.encodingsCacheMs || 120000;
+        if (Date.now() - cached.at < ttl) {
+          if (cached.clean === false) {
+            log('session de secours reutilisee (cache)');
+            return { text: cached.text, playerType: cached.playerType, clean: false };
+          }
+          log('encodings propres via ' + cached.playerType + ' (cache)');
+          return { text: cached.text, playerType: cached.playerType };
+        }
       }
       const started = Date.now();
-      const clean = await firstClean(
-        cfg.playerTypes.map((playerType) =>
-          withTimeout(
-            tryCleanEncodings(channel, stream, playerType, originalTextPromise),
-            cfg.maxEncodingsMs || 3000
-          )
-        )
-      );
+      const budget = cfg.maxEncodingsMs || 3000;
+      let clean = null;
+      let bestLow = null;
+      let waves = 0;
+      const maxWaves = cfg.maxSearchWaves || 2;
+      // Chaque vague interroge tous les types de lecteur en parallele. Si
+      // aucune session n'est propre (pre-roll servi a tout le monde a cet
+      // instant), on retente une vague tant que le budget le permet.
+      while (waves < maxWaves) {
+        waves++;
+        const remaining = Math.max(300, budget - (Date.now() - started));
+        const result = await new Promise((resolve) => {
+          const promises = cfg.playerTypes.map((playerType) =>
+            withTimeout(
+              tryCleanEncodings(channel, stream, playerType, originalTextPromise),
+              remaining
+            )
+          );
+          let pending = promises.length;
+          let done = false;
+          let roundLow = null;
+          const finish = (value) => {
+            if (done) return;
+            done = true;
+            resolve(value);
+          };
+          if (!pending) {
+            finish(null);
+            return;
+          }
+          promises.forEach((promise) => {
+            promise.then((value) => {
+              pending--;
+              if (done) return;
+              if (value) {
+                if (!value.low) {
+                  finish(value);
+                  return;
+                }
+                if (!roundLow || value.height > roundLow.height) roundLow = value;
+              }
+              if (pending === 0) finish(roundLow);
+            });
+          });
+        });
+        if (result) {
+          if (!result.low) {
+            clean = result;
+            break;
+          }
+          if (!bestLow || result.height > bestLow.height) bestLow = result;
+          break;
+        }
+        if (Date.now() - started >= budget - 300) break;
+      }
+      if (!clean) clean = bestLow;
       if (clean) {
         encodingsCache[channel] = {
           text: clean.text,
           playerType: clean.playerType,
+          clean: true,
           at: Date.now()
         };
-        log('encodings propres via ' + clean.playerType + ' (' + (Date.now() - started) + ' ms)');
+        log(
+          'encodings propres via ' +
+            clean.playerType +
+            (clean.low ? ' (qualite reduite ' + clean.height + 'p)' : '') +
+            ' (' +
+            (Date.now() - started) +
+            ' ms)'
+        );
         return clean;
       }
       log('aucune session propre au demarrage (' + (Date.now() - started) + ' ms)');
@@ -553,7 +620,20 @@
       }
     }
 
+    function hasLiveSegments(text) {
+      const lines = text.split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        if (lines[i].startsWith('#EXTINF') && lines[i].includes(',live')) return true;
+      }
+      return false;
+    }
+
     function applyStrip(key, url, text) {
+      // Playlist 100 % pub (pre-roll avant le direct) : remplacer tous les
+      // segments par le filler ne laisse aucune image au lecteur, qui reste
+      // bloque en etat "pub" (bouton play inutilisable). On laisse alors la
+      // vraie pub se jouer (son coupe par main.js) pour que le lecteur avance.
+      if (!hasLiveSegments(text)) return null;
       const strip = stripPlaylist(url, text);
       if (strip.stripped === 0) return null;
 
@@ -729,6 +809,19 @@
             if (response.status !== 200) return response;
             const text = (await originalTextPromise) || '';
             processEncodings(channel, text);
+            // Aucune session propre : on reutilise la session d'origine (celle
+            // que le lecteur a deja demandee) pendant 2 min. Sans ce cache, les
+            // re-demandes du manifeste racine au demarrage ouvraient une
+            // nouvelle session a chaque fois, donc un nouveau pre-roll et un
+            // ecran noir reparti de zero -> chargement infini.
+            if (text) {
+              encodingsCache[channel] = {
+                text,
+                playerType: 'origine',
+                clean: false,
+                at: Date.now()
+              };
+            }
             log('encodings capturés (' + channel + ')');
             return response;
           }
