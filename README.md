@@ -27,6 +27,16 @@ Mise à jour manuelle possible à tout moment : double-clique sur `Twitch-Clean.
 
 Si Windows bloque `Twitch-Clean.bat` (« fichier potentiellement dangereux » / « accès refusé ») : télécharge `Twitch-Clean.txt` depuis la Release et renomme-le en `Twitch-Clean.bat` (clic droit → Renommer). Le fichier n'est alors pas marqué comme téléchargé et s'exécute sans blocage.
 
+## Mise à jour en un clic (sans `.bat`, ni tâche planifiée)
+
+Si le script ne peut pas être lancé (Windows bloque le `.bat` ou la tâche planifiée), pas besoin de store : l'extension se met à jour elle-même.
+
+1. Quand une version plus récente est publiée, une pastille **MAJ** apparaît sur l'icône, une notification Windows propose de l'installer, et le popup affiche **Mise à jour disponible** avec le bouton **Mettre à jour**. Le bouton **Vérifier les mises à jour** force la vérification sans attendre.
+2. Au premier clic, Brave demande de choisir le dossier **TwitchClean** (celui qui contient `manifest.json`). Une seule fois : le dossier est mémorisé ensuite.
+3. L'extension télécharge la dernière version, remplace ses fichiers et se recharge toute seule, ainsi que les onglets Twitch ouverts.
+
+> L'extension vérifie GitHub à l'ouverture du popup, au démarrage de Brave, à l'ouverture de Twitch et toutes les 6 heures. Si tu es sur une version antérieure à la 1.2.17, fais une dernière mise à jour manuelle (ZIP ou script) pour récupérer ce bouton.
+
 ## Options (popup de l'extension)
 
 - **Activer le bloqueur** : blocage réseau et masquage.
