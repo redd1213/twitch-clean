@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Twitch Clean — bloqueur de pubs",
-  "version": "1.2.14",
+  "version": "1.2.15",
   "minimum_chrome_version": "111",
   "description": "Bloque les pubs et traqueurs liés à Twitch, coupe le son pendant les écrans publicitaires et nettoie l'interface.",
   "permissions": ["storage", "declarativeNetRequest", "scripting"],

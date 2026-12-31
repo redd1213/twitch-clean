@@ -6,16 +6,26 @@ Extension **Brave / Chrome / Edge** (non empaquetée) qui bloque les pubs et tra
 
 ## Installation (une seule fois)
 
-1. Télécharge **[Twitch-Clean.bat](https://github.com/redd1213/twitch-clean/releases/latest/download/Twitch-Clean.bat)** (ou le [ZIP complet](https://github.com/redd1213/twitch-clean/releases/latest/download/twitch-clean.zip)).
-2. Double-clique sur `Twitch-Clean.bat` : il télécharge la dernière version dans `%LOCALAPPDATA%\TwitchClean` et ouvre le dossier.
+1. Télécharge le script d'installation :
+   - **[Twitch-Clean.txt](https://github.com/redd1213/twitch-clean/releases/latest/download/Twitch-Clean.txt)** (recommandé : Brave/Windows ne le bloque pas) → renomme-le en `Twitch-Clean.bat`, **ou**
+   - **[Twitch-Clean.bat](https://github.com/redd1213/twitch-clean/releases/latest/download/Twitch-Clean.bat)** (si Windows l'autorise), ou le [ZIP complet](https://github.com/redd1213/twitch-clean/releases/latest/download/twitch-clean.zip).
+2. Double-clique sur `Twitch-Clean.bat` : il télécharge la dernière version dans `%LOCALAPPDATA%\TwitchClean`, active les mises à jour automatiques et ouvre le dossier.
 3. Ouvre `brave://extensions` (ou `chrome://extensions` / `edge://extensions`).
 4. Active le **Mode développeur** (en haut à droite).
 5. Clique **Charger l'extension non empaquetée** et choisis le dossier `%LOCALAPPDATA%\TwitchClean`.
 6. Va sur [twitch.tv](https://www.twitch.tv/) et recharge la page (F5).
 
-## Mise à jour (un seul double-clic)
+## Mise à jour (automatique, rien à faire)
 
-Double-clique sur **Twitch-Clean.bat** : il télécharge la dernière version et remplace les fichiers. L'extension se recharge d'elle-même à la prochaine page Twitch (sinon clique **Actualiser** dans `brave://extensions` puis F5).
+Le script installe une tâche planifiée Windows **`TwitchCleanUpdate`** (vérification silencieuse toutes les heures, sans droits administrateur). Quand une nouvelle version est publiée :
+
+- les fichiers sont remplacés automatiquement dans `%LOCALAPPDATA%\TwitchClean` ;
+- l'extension se recharge d'elle-même à la prochaine page Twitch (sinon **Actualiser** dans `brave://extensions` puis F5).
+
+Journal des mises à jour : `%LOCALAPPDATA%\TwitchClean\update.log`.
+Mise à jour manuelle possible à tout moment : double-clique sur `Twitch-Clean.bat`.
+
+Si Windows bloque `Twitch-Clean.bat` (« fichier potentiellement dangereux » / « accès refusé ») : télécharge `Twitch-Clean.txt` depuis la Release et renomme-le en `Twitch-Clean.bat` (clic droit → Renommer). Le fichier n'est alors pas marqué comme téléchargé et s'exécute sans blocage.
 
 ## Options (popup de l'extension)
 
