@@ -91,6 +91,7 @@
     const streams = Object.create(null);
     const variantIndex = Object.create(null);
     const sourceCache = Object.create(null);
+    const encodingsCache = Object.create(null);
     const failCache = Object.create(null);
     const searchAttempts = Object.create(null);
     const log = deps.log || function () {};
@@ -464,6 +465,15 @@
     // Les types de lecteur sont interroges en parallele : des qu'une session
     // propre repond, on l'utilise (au lieu d'attendre la somme des tentatives).
     async function getCleanEncodings(channel, stream, originalTextPromise) {
+      // Un manifeste racine propre est reutilise pendant 2 min : le lecteur
+      // redemande parfois les encodings au demarrage (retry/plusieurs workers).
+      // Sans cache, un 2e appel pouvait retomber sur une session publicitaire
+      // et relancer le chargement en boucle (ecran noir permanent).
+      const cached = encodingsCache[channel];
+      if (cached && Date.now() - cached.at < (cfg.encodingsCacheMs || 120000)) {
+        log('encodings propres via ' + cached.playerType + ' (cache)');
+        return { text: cached.text, playerType: cached.playerType };
+      }
       const started = Date.now();
       const clean = await firstClean(
         cfg.playerTypes.map((playerType) =>
@@ -474,6 +484,11 @@
         )
       );
       if (clean) {
+        encodingsCache[channel] = {
+          text: clean.text,
+          playerType: clean.playerType,
+          at: Date.now()
+        };
         log('encodings propres via ' + clean.playerType + ' (' + (Date.now() - started) + ' ms)');
         return clean;
       }
