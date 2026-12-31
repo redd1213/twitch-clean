@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="fr">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Twitch Clean — Mise à jour</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --purple: #9146ff;
+        --purple-dark: #772ce8;
+        --bg: #0e0e10;
+        --panel: #18181b;
+        --line: #2f2f35;
+        --text: #efeff1;
+        --muted: #adadb8;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+        background: var(--bg);
+        color: var(--text);
+        font: 15px/1.5 "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
+      }
+      .card {
+        width: 100%;
+        max-width: 520px;
+        padding: 28px;
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 16px;
+      }
+      .head {
+        display: flex;
+        align-items: center;
+        gap: 14px;
+        margin-bottom: 18px;
+      }
+      .logo {
+        width: 46px;
+        height: 46px;
+        border-radius: 12px;
+        background: var(--purple);
+        position: relative;
+        flex: 0 0 auto;
+      }
+      .logo::before {
+        content: "";
+        position: absolute;
+        inset: 13px;
+        border: 2px solid #fff;
+        border-radius: 50%;
+      }
+      .logo::after {
+        content: "";
+        position: absolute;
+        left: 11px;
+        right: 11px;
+        top: 50%;
+        height: 2px;
+        background: #fff;
+        transform: rotate(-45deg);
+      }
+      h1 {
+        margin: 0;
+        font-size: 19px;
+      }
+      .sub {
+        margin: 2px 0 0;
+        font-size: 13px;
+        color: var(--muted);
+      }
+      .status-box {
+        padding: 14px 16px;
+        border-radius: 12px;
+        border: 1px solid var(--line);
+        background: #101014;
+        margin-bottom: 18px;
+      }
+      .status-box.available {
+        border-color: var(--purple);
+        background: #1c1630;
+      }
+      .status-box.error {
+        border-color: #6b2b2b;
+        background: #231416;
+      }
+      .status-title {
+        font-weight: 700;
+        font-size: 15px;
+        margin-bottom: 4px;
+      }
+      .status-text {
+        color: var(--muted);
+        font-size: 13.5px;
+        word-break: break-word;
+      }
+      .status-box.error .status-text {
+        color: #ff8a8a;
+      }
+      .version {
+        margin-top: 8px;
+        font-size: 12px;
+        color: var(--muted);
+      }
+      button {
+        font: inherit;
+        cursor: pointer;
+        border: 0;
+        border-radius: 10px;
+        padding: 11px 16px;
+        font-weight: 600;
+      }
+      button:disabled {
+        opacity: 0.55;
+        cursor: default;
+      }
+      .primary {
+        width: 100%;
+        background: var(--purple);
+        color: #fff;
+        font-size: 15px;
+      }
+      .primary:hover:not(:disabled) {
+        background: var(--purple-dark);
+      }
+      .secondary {
+        margin-top: 10px;
+        width: 100%;
+        background: #2f2f35;
+        color: var(--text);
+        font-size: 13px;
+      }
+      .secondary:hover:not(:disabled) {
+        background: #3a3a40;
+      }
+      .help {
+        margin: 16px 0 0;
+        font-size: 12.5px;
+        line-height: 1.55;
+        color: #8f8f99;
+      }
+      .help strong {
+        color: var(--muted);
+      }
+    </style>
+  </head>
+  <body>
+    <main class="card">
+      <div class="head">
+        <span class="logo" aria-hidden="true"></span>
+        <div>
+          <h1>Twitch Clean</h1>
+          <p class="sub">Mise à jour de l'extension</p>
+        </div>
+      </div>
+
+      <div class="status-box" id="status-box" aria-live="polite">
+        <div class="status-title" id="status-title">Vérification…</div>
+        <div class="status-text" id="status-text">Recherche de la dernière version sur GitHub…</div>
+        <div class="version" id="version-text"></div>
+      </div>
+
+      <button class="primary" id="update-now" type="button" hidden>Mettre à jour maintenant</button>
+      <button class="secondary" id="recheck" type="button">Vérifier à nouveau</button>
+
+      <p class="help">
+        Au premier clic, Brave demande de choisir le dossier <strong>TwitchClean</strong>
+        (celui qui contient <code>manifest.json</code>). Le dossier est mémorisé :
+        les mises à jour suivantes se font en un clic. L'extension se recharge
+        ensuite toute seule, ainsi que les onglets Twitch ouverts.
+      </p>
+    </main>
+    <script src="updater.js"></script>
+    <script src="update.js"></script>
+  </body>
+</html>

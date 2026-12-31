@@ -69,6 +69,70 @@ h1 {
   color: var(--muted);
 }
 
+.update {
+  margin-bottom: 10px;
+  padding: 10px 12px;
+  background: #1c1a24;
+  border: 1px solid #3b2d5c;
+  border-radius: 10px;
+}
+
+.update.is-available {
+  border-color: var(--purple);
+  background: #221b33;
+}
+
+.update.is-error {
+  border-color: #6b2b2b;
+}
+
+.update-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+}
+
+.update-version {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.update-text {
+  margin: 4px 0 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--muted);
+  word-break: break-word;
+}
+
+.update-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.update-actions .update-btn {
+  flex: 1 1 auto;
+  margin: 0;
+  padding: 8px 10px;
+  border: 0;
+  cursor: pointer;
+  font-family: inherit;
+}
+
+.update-actions .update-btn:disabled,
+.update-actions .mini:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.update-actions .mini {
+  margin-left: auto;
+}
+
 .switch {
   display: flex;
   align-items: center;

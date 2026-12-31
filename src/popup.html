@@ -14,6 +14,18 @@
       </div>
     </header>
 
+    <section class="update" id="update-box" aria-live="polite">
+      <div class="update-head">
+        <strong id="update-title">Mises à jour</strong>
+        <span class="update-version" id="update-version"></span>
+      </div>
+      <p class="update-text" id="update-text">Vérification de la dernière version…</p>
+      <div class="update-actions">
+        <button id="update-now" class="btn update-btn" type="button" hidden>Mettre à jour</button>
+        <button id="update-check" class="mini" type="button">Vérifier les mises à jour</button>
+      </div>
+    </section>
+
     <label class="switch">
       <span class="switch-label">
         <strong>Activer le bloqueur</strong>
@@ -78,6 +90,7 @@
       <pre id="logs">Aucun journal pour l'instant.</pre>
     </div>
 
+    <script src="updater.js"></script>
     <script src="popup.js"></script>
   </body>
 </html>

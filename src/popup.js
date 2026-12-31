@@ -12,8 +12,124 @@ const copyBtn = document.getElementById('copy-logs');
 const scriptStatusEl = document.getElementById('script-status');
 const repairBtn = document.getElementById('repair');
 
+const updateBox = document.getElementById('update-box');
+const updateTitle = document.getElementById('update-title');
+const updateVersion = document.getElementById('update-version');
+const updateText = document.getElementById('update-text');
+const updateNowBtn = document.getElementById('update-now');
+const updateCheckBtn = document.getElementById('update-check');
+
+const currentVersion = chrome.runtime.getManifest().version;
 let currentLogs = [];
 let activeTabId = null;
+let updateBusy = false;
+
+function sendUpdateState(available, latest) {
+  try {
+    chrome.runtime.sendMessage(
+      { type: 'twab:update-result', available: !!available, latest: latest || '' },
+      () => void chrome.runtime.lastError
+    );
+  } catch {
+    /* service worker indisponible */
+  }
+}
+
+function renderUpdate(info) {
+  if (!info) return;
+  updateBox.classList.remove('is-available', 'is-error');
+  updateNowBtn.hidden = true;
+  updateNowBtn.disabled = false;
+  updateNowBtn.textContent = 'Mettre à jour';
+  updateNowBtn.classList.remove('is-busy');
+  updateCheckBtn.disabled = false;
+  updateText.style.color = '';
+
+  if (info.available) {
+    updateBox.classList.add('is-available');
+    updateTitle.textContent = 'Mise à jour disponible';
+    updateVersion.textContent = 'v' + info.latest;
+    updateText.textContent =
+      'Version ' +
+      info.latest +
+      ' disponible (actuelle : ' +
+      currentVersion +
+      '). Un clic installe la mise à jour et recharge Twitch.';
+    updateNowBtn.hidden = false;
+    return;
+  }
+  if (info.error) {
+    updateBox.classList.add('is-error');
+    updateTitle.textContent = 'Mises à jour';
+    updateVersion.textContent = 'v' + currentVersion;
+    updateText.textContent = 'Vérification impossible : ' + info.error;
+    updateText.style.color = '#ff8a8a';
+    return;
+  }
+  updateTitle.textContent = 'Mises à jour';
+  updateVersion.textContent = 'v' + currentVersion;
+  updateText.textContent = 'À jour (version ' + currentVersion + ').';
+}
+
+async function refreshUpdate(force) {
+  if (updateBusy) return;
+  updateCheckBtn.disabled = true;
+  updateBox.classList.remove('is-available', 'is-error');
+  if (!updateText.textContent || force || /Vérification impossible/.test(updateText.textContent)) {
+    updateText.textContent = 'Vérification de la dernière version…';
+    updateText.style.color = '';
+  }
+  try {
+    const info = await TCUpdater.checkForUpdate({ force: !!force, throttleMs: TCUpdater.CHECK_THROTTLE_MS });
+    renderUpdate(info);
+    sendUpdateState(!!info.available, info.latest || '');
+  } catch (err) {
+    updateBox.classList.add('is-error');
+    updateText.textContent = 'Vérification impossible : ' + (err && err.message ? err.message : err);
+    updateText.style.color = '#ff8a8a';
+    updateCheckBtn.disabled = false;
+  }
+}
+
+async function applyUpdateFromPopup() {
+  if (updateBusy) return;
+  updateBusy = true;
+  updateNowBtn.disabled = true;
+  updateNowBtn.textContent = 'Mise à jour…';
+  updateCheckBtn.disabled = true;
+  updateBox.classList.add('is-available');
+  updateText.style.color = '';
+  updateText.textContent = 'Préparation du dossier TwitchClean…';
+  try {
+    const dir = await TCUpdater.prepareDirectory();
+    const result = await TCUpdater.applyUpdate(dir, {
+      onStatus: (status) => {
+        if (status && status.message) {
+          updateText.style.color = '';
+          updateText.textContent = status.message;
+        }
+      }
+    });
+    if (!result.updated) {
+      updateBusy = false;
+      renderUpdate({ available: false, latest: result.latest || '' });
+      return;
+    }
+    updateText.textContent =
+      'Mise à jour ' + result.latest + ' installée. Rechargement de l\'extension et des onglets Twitch…';
+    sendUpdateState(false, result.latest);
+    await TCUpdater.reloadAfterUpdate();
+  } catch (err) {
+    updateBusy = false;
+    updateNowBtn.disabled = false;
+    updateNowBtn.textContent = 'Réessayer';
+    updateCheckBtn.disabled = false;
+    updateBox.classList.remove('is-available');
+    updateBox.classList.add('is-error');
+    updateText.textContent = 'Mise à jour impossible : ' + (err && err.message ? err.message : err);
+    updateText.style.color = '#ff8a8a';
+  }
+}
 
 function renderStatus(enabled) {
   statusEl.textContent = enabled ? 'Protection active' : 'Protection désactivée';
@@ -127,6 +243,7 @@ async function init() {
   renderStrip(stripToggle.checked);
   renderSkip(skipToggle.checked);
   renderLogs(stored.logs);
+  refreshUpdate(false);
 
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -178,6 +295,12 @@ skipToggle.addEventListener('change', async () => {
 });
 
 repairBtn.addEventListener('click', repair);
+
+updateNowBtn.addEventListener('click', applyUpdateFromPopup);
+
+updateCheckBtn.addEventListener('click', () => {
+  refreshUpdate(true);
+});
 
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === 'local' && changes.logs) renderLogs(changes.logs.newValue);
