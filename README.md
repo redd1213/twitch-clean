@@ -32,9 +32,10 @@ Si Windows bloque `Twitch-Clean.bat` (« fichier potentiellement dangereux » / 
 - **Activer le bloqueur** : blocage réseau et masquage.
 - **Contournement SSAI** : remplace la session publicitaire par une session propre (recommandé).
 - **Écran noir sur les pubs restantes** : si aucune source propre n'existe, les segments pub sont remplacés par un écran noir muet au lieu de la pub.
+- **Sauter les pubs mid-roll** (expérimental, désactivé par défaut) : retire le bloc pub d'une playlist quand le direct suit, pour reprendre la lecture sans écran noir.
 - **Diagnostic** : logs et bouton Copier pour signaler un problème.
 
-Si la lecture devient instable, désactive « Contournement SSAI » et « Écran noir » : le blocage réseau et les Boucliers Brave restent actifs.
+Si la lecture devient instable, désactive « Contournement SSAI », « Écran noir » et « Sauter les pubs mid-roll » : le blocage réseau et les Boucliers Brave restent actifs.
 
 ## Signaler un problème
 
