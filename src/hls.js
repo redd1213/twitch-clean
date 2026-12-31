@@ -49,6 +49,20 @@
     // repli : la recherche continue en arriere-plan et le poll suivant prend
     // la session propre si elle est trouvee (evite de bloquer chaque poll 2,5 s).
     backupSoftMs: 800,
+    // Anti-matraquage pendant un pod ou toutes les sessions sont pub : apres
+    // le 1er echec complet (tous les types testes), les tentatives suivantes
+    // n'interrogent qu'un sous-ensemble de ces types, en rotation, et l'attente
+    // entre deux tentatives augmente : 1 s, 2 s, puis 3 s maximum.
+    retryPlayerTypes: [
+      'site',
+      'popout',
+      'embed',
+      'dashboard',
+      'channel_home_live',
+      'frontpage'
+    ],
+    retryTypeCount: 4,
+    retryMaxCooldownMs: 3000,
     // Mode experimental "sauter le mid-roll" : quand la playlist contient un
     // bloc de segments pub suivi de segments live, on retire le bloc pub et on
     // augmente MEDIA-SEQUENCE (comme Twitch le fait plus tard). Activable via
@@ -128,6 +142,8 @@
     const stripLogAt = Object.create(null);
     const skipLogAt = Object.create(null);
     const detectLogAt = Object.create(null);
+    const retryFailures = Object.create(null);
+    const backupLogAt = Object.create(null);
     let fillerBytes = null;
 
     function parseAttributes(str) {
@@ -452,7 +468,7 @@
       });
     }
 
-    async function tryCleanEncodings(channel, stream, playerType, originalTextPromise) {
+    async function tryCleanEncodings(channel, stream, playerType, originalTextPromise, stats) {
       try {
         const token = await requestToken(channel, playerType);
         if (!token) return null;
@@ -488,7 +504,11 @@
           if (probeResponse.status !== 200) return null;
           const probeText = await probeResponse.text();
           if (hasAds(probeText)) {
-            log(playerType + ' : flux encore publicitaire');
+            // Pas de log par type : le bilan de la vague est logue une fois.
+            if (stats) {
+              stats.ads++;
+              stats.types.push(playerType);
+            }
             return null;
           }
         }
@@ -539,10 +559,11 @@
       while (waves < maxWaves) {
         waves++;
         const remaining = Math.max(300, budget - (Date.now() - started));
+        const waveStats = { ads: 0, types: [] };
         const result = await new Promise((resolve) => {
           const promises = cfg.playerTypes.map((playerType) =>
             withTimeout(
-              tryCleanEncodings(channel, stream, playerType, originalTextPromise),
+              tryCleanEncodings(channel, stream, playerType, originalTextPromise, waveStats),
               remaining
             )
           );
@@ -581,6 +602,17 @@
           if (!bestLow || result.height > bestLow.height) bestLow = result;
           break;
         }
+        if (waveStats.ads > 0) {
+          log(
+            'encodings : ' +
+              waveStats.ads +
+              ' type(s) encore publicitaire(s), vague ' +
+              waves +
+              ' (' +
+              (Date.now() - started) +
+              ' ms)'
+          );
+        }
         if (Date.now() - started >= budget - 300) break;
       }
       if (!clean) clean = bestLow;
@@ -605,7 +637,7 @@
       return null;
     }
 
-    async function tryCleanBackup(channel, stream, info, playerType) {
+    async function tryCleanBackup(channel, stream, info, playerType, stats) {
       try {
         const token = await requestToken(channel, playerType);
         if (!token) return null;
@@ -624,7 +656,11 @@
         if (!variantText) return null;
 
         if (hasAds(variantText)) {
-          log(playerType + ' : flux encore publicitaire');
+          // Pas de log par type : le bilan de la vague est logue une fois.
+          if (stats) {
+            stats.ads++;
+            stats.types.push(playerType);
+          }
           return null;
         }
         return { text: variantText, variantUrl, playerType };
@@ -634,20 +670,55 @@
       }
     }
 
-    async function getCleanBackup(channel, stream, info) {
+    // `round` = nombre de recherches deja echouees pour cette variante.
+    // round 0 : tous les types sont testes. Ensuite : sous-ensemble en rotation
+    // (cfg.retryPlayerTypes) pour ne pas matraquer Twitch pendant un pod.
+    async function getCleanBackup(channel, stream, info, round) {
       const started = Date.now();
+      const failedRounds = Math.max(0, Number(round) || 0);
       // On interroge une NOUVELLE session pour chaque type, y compris celui
       // de la session courante : une pub (mid-roll) est attachee a la session,
       // pas au playerType, donc une session fraiche n'a pas la pub en cours.
-      const types = cfg.playerTypes.slice();
+      const allTypes = cfg.playerTypes.slice();
+      let types = allTypes;
+      const poolSource = Array.isArray(cfg.retryPlayerTypes) ? cfg.retryPlayerTypes : [];
+      const pool = poolSource.filter((t) => allTypes.indexOf(t) !== -1);
+      if (failedRounds > 0 && pool.length) {
+        const size = Math.max(1, Math.min(pool.length, cfg.retryTypeCount || 4));
+        const offset = ((failedRounds - 1) * size) % pool.length;
+        const subset = [];
+        for (let i = 0; i < size; i++) subset.push(pool[(offset + i) % pool.length]);
+        types = subset;
+      }
+      const stats = { ads: 0, types: [] };
       const clean = await firstClean(
         types.map((playerType) =>
-          withTimeout(tryCleanBackup(channel, stream, info, playerType), cfg.maxBackupMs || 2500)
+          withTimeout(
+            tryCleanBackup(channel, stream, info, playerType, stats),
+            cfg.maxBackupMs || 2500
+          )
         )
       );
       if (clean) {
+        backupLogAt[channel] = 0;
         log('source propre trouvée via ' + clean.playerType + ' (' + (Date.now() - started) + ' ms)');
         return clean;
+      }
+      // Un seul bilan par vague, au plus un toutes les 10 s par chaine.
+      const now = Date.now();
+      if (now - (backupLogAt[channel] || 0) > 10000) {
+        backupLogAt[channel] = now;
+        log(
+          'recherche session propre : ' +
+            types.length +
+            ' type(s) testé(s), ' +
+            stats.ads +
+            ' encore publicitaire(s)' +
+            (failedRounds > 0 ? ' (tentative ' + (failedRounds + 1) + ')' : '') +
+            ' (' +
+            (Date.now() - started) +
+            ' ms)'
+        );
       }
       return null;
     }
@@ -842,6 +913,7 @@
       if (!hasAds(text)) {
         const cleanKey = info.channel + '|' + info.resolution;
         delete failCache[cleanKey];
+        delete retryFailures[cleanKey];
         return text;
       }
 
@@ -864,6 +936,7 @@
         const freshText = await fetchText(cached.variantUrl);
         if (freshText && !hasAds(freshText)) {
           cached.at = Date.now();
+          delete retryFailures[key];
           return freshText;
         }
         delete sourceCache[key];
@@ -906,11 +979,13 @@
       // en direct). On cherche donc toujours une session propre, y compris
       // pendant un mid-roll de 180 s.
       const searchStart = Date.now();
+      const round = retryFailures[key] || 0;
       let searchPromise = pendingSearch[key];
       if (!searchPromise) {
-        searchPromise = getCleanBackup(info.channel, stream, info).then((result) => {
+        searchPromise = getCleanBackup(info.channel, stream, info, round).then((result) => {
           if (result) {
             delete failCache[key];
+            delete retryFailures[key];
             sourceCache[key] = {
               variantUrl: result.variantUrl,
               playerType: result.playerType,
@@ -930,6 +1005,7 @@
       ]);
       if (backup) {
         delete failCache[key];
+        delete retryFailures[key];
         sourceCache[key] = {
           variantUrl: backup.variantUrl,
           playerType: backup.playerType,
@@ -946,11 +1022,17 @@
         return backup.text;
       }
 
-      // Echec : on retente toutes les ~1 s pendant la pub pour basculer des
-      // qu'une session propre apparait (le lecteur redemande la playlist a
-      // chaque poll). cfg.retryCooldownMs est configurable (tests).
-      const cooldown =
+      // Echec : on retente pendant la pub avec un delai progressif pour
+      // basculer des qu'une session propre apparait sans matraquer Twitch :
+      // 1er echec -> retryCooldownMs (1 s), 2e -> 2 s, 3e et suivants ->
+      // retryMaxCooldownMs (3 s max). Configurable (tests).
+      const base =
         cfg.retryCooldownMs === undefined ? 1000 : Math.max(0, cfg.retryCooldownMs);
+      const cap =
+        cfg.retryMaxCooldownMs === undefined ? 3000 : Math.max(base, cfg.retryMaxCooldownMs);
+      const failures = (retryFailures[key] || 0) + 1;
+      retryFailures[key] = failures;
+      const cooldown = Math.min(cap, base * failures);
       failCache[key] = Date.now() + cooldown;
 
       const handled = fallbackAds();
