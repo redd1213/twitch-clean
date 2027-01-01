@@ -58,5 +58,15 @@
       "initiatorDomains": ["twitch.tv"],
       "resourceTypes": ["xmlhttprequest", "script", "image", "other"]
     }
+  },
+  {
+    "id": 7,
+    "priority": 2,
+    "action": { "type": "block" },
+    "condition": {
+      "requestDomains": ["spade.twitch.tv"],
+      "initiatorDomains": ["twitch.tv"],
+      "resourceTypes": ["script", "image", "xmlhttprequest", "ping", "other"]
+    }
   }
 ]
