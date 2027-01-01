@@ -854,10 +854,30 @@ const CFG = {
       assets: [{ name: 'twitch-clean.zip', browser_download_url: 'https://example.test/t.zip' }]
     });
     const releaseOk = release.latest === '1.2.17' && release.url === 'https://example.test/t.zip';
+    const releaseDigest = U.parseRelease({
+      tag_name: 'v1.2.17',
+      assets: [
+        {
+          name: 'twitch-clean.zip',
+          browser_download_url: 'https://example.test/t.zip',
+          digest: 'sha256:' + 'ab'.repeat(32)
+        }
+      ]
+    });
+    const releaseOtherZip = U.parseRelease({
+      tag_name: 'v1.2.17',
+      assets: [{ name: 'autre.zip', browser_download_url: 'https://evil.test/x.zip' }]
+    });
+    const digestOk =
+      releaseDigest.digest === 'ab'.repeat(32) &&
+      releaseOtherZip.url === U.ZIP_FALLBACK_URL &&
+      releaseOtherZip.digest === '';
     const pathsOk =
       U.safeEntryPath('../evil.txt') === null &&
       U.safeEntryPath('/etc/passwd') === null &&
       U.safeEntryPath('C:/x.txt') === null &&
+      U.safeEntryPath('src/a:b.js') === null &&
+      U.safeEntryPath('src/hls.js.') === null &&
       U.safeEntryPath('src/hls.js') === 'src/hls.js' &&
       U.safeEntryPath('src\\hls.js') === 'src/hls.js';
 
@@ -879,7 +899,7 @@ const CFG = {
       badRejected = true;
     }
 
-    const ok = versionsOk && releaseOk && pathsOk && unzipOk && badRejected;
+    const ok = versionsOk && releaseOk && digestOk && pathsOk && unzipOk && badRejected;
     console.log('[14] updater : versions, Release, ZIP et chemins surs :', ok);
     if (!ok) process.exitCode = 1;
 
@@ -1176,5 +1196,341 @@ const CFG = {
       engine.isAdSegment('https://video.example.test/ad1.ts?dna=abc') === true;
     console.log('[18] 100% pub : aucun segment pub sur le reseau (filler local) :', ok);
     if (!ok) process.exitCode = 1;
+  }
+
+  // 19) Updater : une panne reseau n'est pas deguisee en "deja a jour",
+  // l'empreinte SHA-256 et la version du ZIP sont verifiees avant d'ecrire.
+  {
+    const updaterSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'updater.js'), 'utf8');
+    const sandbox = {};
+    const U = new Function('globalThis', updaterSrc + '\nreturn globalThis.TCUpdater;')(sandbox);
+    const store = {};
+    const prevChrome = global.chrome;
+    const prevFetch = global.fetch;
+    const prevCrypto = global.crypto;
+    let writes = 0;
+    const dir = {
+      async getFileHandle() {
+        writes++;
+        throw new Error('ne doit pas ecrire');
+      },
+      async getDirectoryHandle() {
+        writes++;
+        throw new Error('ne doit pas ecrire');
+      }
+    };
+    try {
+      global.chrome = {
+        runtime: { getManifest: () => ({ version: '1.2.20' }) },
+        storage: {
+          local: {
+            get: async (defaults) => {
+              const out = {};
+              for (const k of Object.keys(defaults)) out[k] = k in store ? store[k] : defaults[k];
+              return out;
+            },
+            set: async (obj) => {
+              Object.assign(store, obj);
+            }
+          }
+        }
+      };
+
+      // 19a) erreur reseau -> applyUpdate doit lever, pas renvoyer updated:false
+      global.fetch = async () => new Response('down', { status: 503 });
+      let errA = '';
+      try {
+        await U.applyUpdate(dir, {});
+      } catch (e) {
+        errA = String((e && e.message) || e);
+      }
+      const networkOk = /503/.test(errA) && writes === 0;
+
+      // 19b) empreinte SHA-256 differente -> refus avant toute ecriture
+      const zipData = new Uint8Array(2000);
+      zipData.fill(65);
+      global.fetch = async (url) => {
+        const u = String(url);
+        if (u === U.RELEASES_API) {
+          return new Response(
+            JSON.stringify({
+              tag_name: 'v1.2.21',
+              assets: [
+                {
+                  name: 'twitch-clean.zip',
+                  browser_download_url: 'https://example.test/twitch-clean.zip',
+                  digest: 'sha256:' + '00'.repeat(32)
+                }
+              ]
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(zipData, { status: 200 });
+      };
+      let errB = '';
+      try {
+        await U.applyUpdate(dir, {});
+      } catch (e) {
+        errB = String((e && e.message) || e);
+      }
+      const digestOk = /empreinte SHA-256/.test(errB) && writes === 0;
+
+      // 19c) version du ZIP differente de la Release -> refus
+      const buf = await (async () => {
+        // petit ZIP stocke (methode 0) contenant un manifest 1.2.20
+        const enc = new TextEncoder();
+        const files = [
+          {
+            name: 'manifest.json',
+            content: '{"manifest_version":3,"name":"Twitch Clean","version":"1.2.20"}'
+          },
+          { name: 'src/hls.js', content: 'x'.repeat(1500) }
+        ];
+        const chunks = [];
+        const central = [];
+        let offset = 0;
+        for (const f of files) {
+          const name = enc.encode(f.name);
+          const data = enc.encode(f.content);
+          const crc = U.crc32(data);
+          const local = new Uint8Array(30 + name.length);
+          const lv = new DataView(local.buffer);
+          lv.setUint32(0, 0x04034b50, true);
+          lv.setUint16(4, 20, true);
+          lv.setUint32(14, crc, true);
+          lv.setUint32(18, data.length, true);
+          lv.setUint32(22, data.length, true);
+          lv.setUint16(26, name.length, true);
+          local.set(name, 30);
+          chunks.push(local, data);
+          const cd = new Uint8Array(46 + name.length);
+          const cv = new DataView(cd.buffer);
+          cv.setUint32(0, 0x02014b50, true);
+          cv.setUint16(4, 20, true);
+          cv.setUint16(6, 20, true);
+          cv.setUint32(16, crc, true);
+          cv.setUint32(20, data.length, true);
+          cv.setUint32(24, data.length, true);
+          cv.setUint16(28, name.length, true);
+          cv.setUint32(42, offset, true);
+          cd.set(name, 46);
+          central.push(cd);
+          offset += local.length + data.length;
+        }
+        const cdSize = central.reduce((n, c) => n + c.length, 0);
+        const eocd = new Uint8Array(22);
+        const ev = new DataView(eocd.buffer);
+        ev.setUint32(0, 0x06054b50, true);
+        ev.setUint16(8, files.length, true);
+        ev.setUint16(10, files.length, true);
+        ev.setUint32(12, cdSize, true);
+        ev.setUint32(16, offset, true);
+        const out = new Uint8Array(offset + cdSize + 22);
+        let p = 0;
+        for (const c of chunks) {
+          out.set(c, p);
+          p += c.length;
+        }
+        for (const c of central) {
+          out.set(c, p);
+          p += c.length;
+        }
+        out.set(eocd, p);
+        return out.buffer;
+      })();
+      const digestBuf = require('crypto').createHash('sha256').update(Buffer.from(buf)).digest('hex');
+      global.fetch = async (url) => {
+        const u = String(url);
+        if (u === U.RELEASES_API) {
+          return new Response(
+            JSON.stringify({
+              tag_name: 'v1.2.21',
+              assets: [
+                {
+                  name: 'twitch-clean.zip',
+                  browser_download_url: 'https://example.test/twitch-clean.zip',
+                  digest: 'sha256:' + digestBuf
+                }
+              ]
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(buf, { status: 200 });
+      };
+      let errC = '';
+      try {
+        await U.applyUpdate(dir, {});
+      } catch (e) {
+        errC = String((e && e.message) || e);
+      }
+      const versionOk = /Version du ZIP/.test(errC) && writes === 0;
+
+      const ok19 = networkOk && digestOk && versionOk;
+      if (!ok19) console.log('[19] details', { errA, errB, errC, writes });
+      console.log('[19] updater : erreur reseau, empreinte SHA-256 et version ZIP verifiees :', ok19);
+      if (!ok19) process.exitCode = 1;
+    } finally {
+      global.chrome = prevChrome;
+      global.fetch = prevFetch;
+      global.crypto = prevCrypto;
+    }
+  }
+
+  // 20) Worker : fetch(Request) / fetch(URL) interceptes (filler) et reglages
+  // propages a chaud (vaftOff) sans laisser passer de segment pub.
+  {
+    const realCalls = [];
+    const listeners = [];
+    const fakeSelf = {
+      fetch: function (u) {
+        const s = typeof u === 'string' ? u : u && u.url ? u.url : String(u);
+        realCalls.push(s);
+        return Promise.resolve(new Response('real', { status: 200 }));
+      },
+      addEventListener: (type, fn) => {
+        if (type === 'message') listeners.push(fn);
+      },
+      postMessage: () => {}
+    };
+    const fakeFactory = (cfg, deps) => ({
+      isAdSegment: (u) => String(u).includes('/ad1.ts'),
+      adFiller: () => new Response('filler', { status: 200 }),
+      looksLikePlaylist: (u) => String(u).includes('/a.m3u8'),
+      handle: async (u) => new Response('playlist:' + u, { status: 200 })
+    });
+    // Evaluer directement workerBootstrap avec self = fakeSelf.
+    const runBootstrap = new Function(
+      'self',
+      extractFunction('workerBootstrap') + '\nreturn workerBootstrap;'
+    )(fakeSelf);
+    const cfg = { vaftOff: false, stripAds: true, skipMidrollAds: false };
+    runBootstrap(cfg, fakeFactory);
+
+    const rReq = await fakeSelf.fetch(new Request('https://video.example.test/ad1.ts?x=1'));
+    const rUrl = await fakeSelf.fetch(new URL('https://video.example.test/ad1.ts?x=2'));
+    const rPlaylist = await fakeSelf.fetch(new URL('https://video.example.test/a.m3u8'));
+    const intercepted =
+      (await rReq.text()) === 'filler' &&
+      (await rUrl.text()) === 'filler' &&
+      (await rPlaylist.text()).startsWith('playlist:') &&
+      realCalls.length === 0;
+
+    let stopped = 0;
+    listeners[0]({
+      data: { __twabCfg: { vaftOff: true, stripAds: true, skipMidrollAds: false } },
+      stopImmediatePropagation: () => {
+        stopped++;
+      }
+    });
+    const rAfter = await fakeSelf.fetch(new Request('https://video.example.test/ad1.ts?x=3'));
+    const liveConfigOk =
+      stopped === 1 &&
+      cfg.vaftOff === true &&
+      (await rAfter.text()) === 'real' &&
+      realCalls.length === 1;
+
+    const ok20 = intercepted && liveConfigOk;
+    console.log('[20] worker : Request/URL interceptes + config a chaud :', ok20);
+    if (!ok20) process.exitCode = 1;
+  }
+
+  // 21) findVariant strict : un codec different a la meme resolution est
+  // refuse (evite l'erreur de decodage 3000), le strip prend le relais.
+  {
+    const HVEC_ENCODINGS = [
+      '#EXTM3U',
+      '#EXT-X-STREAM-INF:BANDWIDTH=100,RESOLUTION=1280x720,FRAME-RATE=60.000,CODECS="hvc1.1.6.L120.90"',
+      'https://backup.example.test/b.m3u8'
+    ].join('\n');
+    const fetched = [];
+    const deps = {
+      fetch: (url) => {
+        const u = String(url);
+        fetched.push(u);
+        if (u.includes('/channel/hls/') && u.includes('sig='))
+          return Promise.resolve(new Response(HVEC_ENCODINGS, { status: 200 }));
+        if (u.includes('/channel/hls/')) return Promise.resolve(new Response(ENCODINGS, { status: 200 }));
+        if (u.endsWith('/a.m3u8')) return Promise.resolve(new Response(AD_PLAYLIST, { status: 200 }));
+        if (u.includes('backup.example.test/b.m3u8'))
+          return Promise.resolve(new Response(CLEAN_PLAYLIST, { status: 200 }));
+        return Promise.resolve(new Response('nope', { status: 404 }));
+      },
+      gql: () =>
+        Promise.resolve({
+          status: 200,
+          body: JSON.stringify({ data: { streamPlaybackAccessToken: { value: 'v', signature: 's' } } })
+        }),
+      log: () => {}
+    };
+    const engine = createEngine(
+      Object.assign({}, CFG, {
+        playerTypes: ['site'],
+        retryPlayerTypes: ['site'],
+        encodingsSubstitution: false,
+        variantSubstitution: true,
+        stripAds: true,
+        adSegmentTtl: 60000,
+        adFillerB64: 'AAECAw=='
+      }),
+      deps
+    );
+    await engine.handle('https://usher.ttvnw.net/api/channel/hls/testchan.m3u8?allow_source=true');
+    const text = await (await engine.handle('https://video.example.test/a.m3u8')).text();
+    const ok21 =
+      fetched.some((u) => u.includes('/channel/hls/') && u.includes('sig=')) &&
+      !fetched.some((u) => u.includes('b.m3u8')) &&
+      engine.isAdSegment('https://video.example.test/ad1.ts') === true &&
+      text.includes('ad1.ts');
+    console.log('[21] codec different refuse en correspondance exacte :', ok21);
+    if (!ok21) process.exitCode = 1;
+  }
+
+  // 22) Interrupteur maitre : les attributs data-twab-disabled coupent le
+  // moteur SSAI (isVaftDisabled), background.js bascule le ruleset "ads"
+  // (bonne API Chrome), et le manifeste ne demande plus les domaines pub.
+  {
+    const attrs = new Set();
+    const fakeDocument = {
+      documentElement: {
+        hasAttribute: (name) => attrs.has(name)
+      }
+    };
+    const isVaftDisabled = new Function(
+      'document',
+      'VAFT_OFF_ATTR',
+      'DISABLED_ATTR',
+      extractFunction('isVaftDisabled') + '\nreturn isVaftDisabled();'
+    );
+    const dflt = isVaftDisabled(fakeDocument, 'data-twab-vaft-off', 'data-twab-disabled');
+    attrs.add('data-twab-disabled');
+    const masterOff = isVaftDisabled(fakeDocument, 'data-twab-vaft-off', 'data-twab-disabled');
+    attrs.clear();
+    attrs.add('data-twab-vaft-off');
+    const vaftOff = isVaftDisabled(fakeDocument, 'data-twab-vaft-off', 'data-twab-disabled');
+    const engineOk = dflt === false && masterOff === true && vaftOff === true;
+
+    const bg = fs.readFileSync(path.join(__dirname, '..', 'src', 'background.js'), 'utf8');
+    const bgOk =
+      bg.includes('disableRulesetIds') &&
+      bg.includes('enableRulesetIds') &&
+      !/disableRuleIds|enableRuleIds/.test(bg);
+
+    const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'manifest.json'), 'utf8'));
+    const hosts = manifest.host_permissions || [];
+    const manifestOk =
+      hosts.length === 4 &&
+      hosts.some((h) => h.includes('twitch.tv')) &&
+      !hosts.some((h) => h.includes('doubleclick') || h.includes('amazon-adsystem'));
+
+    const rules = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'rules', 'ads.json'), 'utf8'));
+    const rulesOk =
+      rules.some((r) => r.id === 7 && r.condition.requestDomains.includes('spade.twitch.tv')) &&
+      rules.every((r) => r.action && r.action.type === 'block');
+
+    const ok22 = engineOk && bgOk && manifestOk && rulesOk;
+    console.log('[22] interrupteur maitre : SSAI coupe + ruleset DNR + permissions reduites :', ok22);
+    if (!ok22) process.exitCode = 1;
   }
 })();
