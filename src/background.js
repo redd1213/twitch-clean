@@ -33,18 +33,70 @@ async function checkDiskVersion() {
 
 // ---------- Mise a jour en un clic (GitHub Releases) ----------
 
-function setUpdateBadge(available) {
+let updateAvailable = false;
+
+// Un badge par onglet (tabId) prime sur le badge global : on recalcule donc
+// le texte de chaque onglet connu pour ne jamais masquer "MAJ" avec le compteur.
+function applyTabBadge(tabId) {
   try {
-    if (available) {
+    const count = counts.get(tabId) || 0;
+    chrome.action.setBadgeText({
+      tabId,
+      text: updateAvailable ? 'MAJ' : count > 0 ? String(count) : ''
+    });
+  } catch {
+    /* onglet ferme */
+  }
+}
+
+function setUpdateBadge(available) {
+  updateAvailable = !!available;
+  try {
+    if (updateAvailable) {
       chrome.action.setBadgeBackgroundColor({ color: '#f59e0b' });
       chrome.action.setBadgeText({ text: 'MAJ' });
     } else {
       chrome.action.setBadgeText({ text: '' });
       chrome.action.setBadgeBackgroundColor({ color: '#9146FF' });
     }
+    for (const tabId of counts.keys()) applyTabBadge(tabId);
   } catch {
     /* badge indisponible */
   }
+}
+
+// ---------- Interrupteur maitre : active/desactive les regles reseau ----------
+
+async function applyEnabledSetting(enabled) {
+  try {
+    if (!chrome.declarativeNetRequest || !chrome.declarativeNetRequest.updateEnabledRulesets) return;
+    if (enabled === false) {
+      await chrome.declarativeNetRequest.updateEnabledRulesets({ disableRulesetIds: ['ads'] });
+    } else {
+      await chrome.declarativeNetRequest.updateEnabledRulesets({ enableRulesetIds: ['ads'] });
+    }
+  } catch {
+    /* regles indisponibles : le reste du blocage continue */
+  }
+}
+
+async function syncEnabledSetting() {
+  try {
+    const stored = await chrome.storage.local.get({ enabled: true });
+    await applyEnabledSetting(stored.enabled !== false);
+  } catch {
+    /* ignore */
+  }
+}
+
+try {
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === 'local' && changes.enabled) {
+      applyEnabledSetting(changes.enabled.newValue !== false);
+    }
+  });
+} catch {
+  /* storage indisponible */
 }
 
 async function clearUpdateNotifications() {
@@ -187,6 +239,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   checkDiskVersion();
 
   if (msg.type === 'twab:update-result') {
+    // Seules nos pages d'extension (popup) peuvent annoncer un etat de MAJ.
+    if (sender && sender.tab) return;
     handleUpdateState(!!msg.available, msg.latest || '');
     return;
   }
@@ -195,7 +249,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     const tabId = sender.tab.id;
     const count = Number(msg.count) || 0;
     counts.set(tabId, count);
-    chrome.action.setBadgeText({ tabId, text: count > 0 ? String(count) : '' });
+    applyTabBadge(tabId);
     return;
   }
 
@@ -212,6 +266,7 @@ try {
 }
 
 // Au demarrage du service worker (y compris apres chrome.runtime.reload()).
+syncEnabledSetting();
 ensureUpdateAlarm();
 checkUpdate(false);
 reloadTwitchTabsIfNeeded();

@@ -45,6 +45,14 @@ function renderUpdate(info) {
   updateCheckBtn.disabled = false;
   updateText.style.color = '';
 
+  if (info.error) {
+    updateBox.classList.add('is-error');
+    updateTitle.textContent = 'Mises à jour';
+    updateVersion.textContent = 'v' + currentVersion;
+    updateText.textContent = 'Vérification impossible : ' + info.error;
+    updateText.style.color = '#ff8a8a';
+    return;
+  }
   if (info.available) {
     updateBox.classList.add('is-available');
     updateTitle.textContent = 'Mise à jour disponible';
@@ -56,14 +64,6 @@ function renderUpdate(info) {
       currentVersion +
       '). Un clic installe la mise à jour et recharge Twitch.';
     updateNowBtn.hidden = false;
-    return;
-  }
-  if (info.error) {
-    updateBox.classList.add('is-error');
-    updateTitle.textContent = 'Mises à jour';
-    updateVersion.textContent = 'v' + currentVersion;
-    updateText.textContent = 'Vérification impossible : ' + info.error;
-    updateText.style.color = '#ff8a8a';
     return;
   }
   updateTitle.textContent = 'Mises à jour';
@@ -254,8 +254,18 @@ async function init() {
 
     activeTabId = tab.id;
 
-    const isTwitch = typeof tab.url === 'string' && tab.url.includes('twitch.tv');
-    if (!isTwitch && typeof tab.url === 'string') {
+    // Sans permission "tabs", tab.url est absent pour tout onglet hors de nos
+    // domaines autorises : traiter ce cas comme "pas un onglet Twitch".
+    let isTwitch = false;
+    if (typeof tab.url === 'string') {
+      try {
+        const host = new URL(tab.url).hostname.toLowerCase();
+        isTwitch = host === 'twitch.tv' || host.endsWith('.twitch.tv');
+      } catch {
+        isTwitch = false;
+      }
+    }
+    if (!isTwitch) {
       scriptStatusEl.textContent = 'Ouvre un onglet Twitch.tv pour tester.';
       scriptStatusEl.style.color = 'var(--muted)';
       repairBtn.hidden = true;

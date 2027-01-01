@@ -46,12 +46,17 @@
       .trim();
     if (!parseVersion(latest)) throw new Error('Version de Release illisible');
     const assets = Array.isArray(json.assets) ? json.assets : [];
-    const zip =
-      assets.find((a) => a && a.name === ZIP_ASSET) ||
-      assets.find((a) => a && typeof a.name === 'string' && a.name.endsWith('.zip'));
+    // Uniquement l'asset au nom fixe : jamais un ZIP quelconque de la Release.
+    const zip = assets.find((a) => a && a.name === ZIP_ASSET);
+    // GitHub fournit un condensat SHA-256 pour chaque asset (format "sha256:<hex>").
+    let digest = '';
+    if (zip && typeof zip.digest === 'string' && /^sha256:[0-9a-f]{64}$/i.test(zip.digest.trim())) {
+      digest = zip.digest.trim().toLowerCase().slice(7);
+    }
     return {
       latest,
       url: (zip && zip.browser_download_url) || ZIP_FALLBACK_URL,
+      digest,
       publishedAt: typeof json.published_at === 'string' ? json.published_at : '',
       notes: typeof json.body === 'string' ? json.body : ''
     };
@@ -85,6 +90,9 @@
     const parts = p.split('/');
     for (const part of parts) {
       if (part === '..' || part === '.') return null;
+      // Caractères interdits/ambiguës sous Windows (flux NTFS, noms réservés).
+      if (/[:*?"<>|]/.test(part) || /[ .]$/.test(part)) return null;
+      if (!part) continue;
     }
     const clean = parts.filter(Boolean).join('/');
     return clean || null;
@@ -113,9 +121,11 @@
     }
     if (eocd < 0) throw new Error('ZIP illisible (fin de répertoire introuvable)');
     const total = view.getUint16(eocd + 10, true);
+    if (total > 500) throw new Error('ZIP suspect (trop de fichiers)');
     let off = view.getUint32(eocd + 16, true);
     const td = new TextDecoder('utf-8');
     const out = [];
+    let totalSize = 0;
     for (let n = 0; n < total; n++) {
       if (off + 46 > u8.length || view.getUint32(off, true) !== 0x02014b50) {
         throw new Error('ZIP illisible (répertoire central)');
@@ -138,6 +148,8 @@
       const dataStart = lho + 30 + localNameLen + localExtraLen;
       if (dataStart + csize > u8.length) throw new Error('ZIP illisible (données tronquées)');
       if (usize > 20 * 1024 * 1024) throw new Error('ZIP suspect (fichier trop volumineux)');
+      totalSize += usize;
+      if (totalSize > 60 * 1024 * 1024) throw new Error('ZIP suspect (taille totale trop importante)');
 
       const path = safeEntryPath(rawName);
       if (!path) throw new Error('ZIP refusé (chemin invalide : ' + rawName + ')');
@@ -306,6 +318,7 @@
       const next = {
         latest: info.latest,
         url: info.url,
+        digest: info.digest || '',
         checkedAt: Date.now(),
         publishedAt: info.publishedAt,
         error: null
@@ -336,8 +349,10 @@
     const opts = options || {};
     const onStatus = typeof opts.onStatus === 'function' ? opts.onStatus : function () {};
     const info = await checkForUpdate({ force: true, throttleMs: 0 });
-    if (!info.available) return { updated: false, reason: 'up-to-date', latest: info.latest || '' };
+    // L'erreur doit etre testee AVANT "pas de mise a jour" : sinon une panne
+    // reseau ressemble a une extension deja a jour.
     if (info.error) throw new Error(info.error);
+    if (!info.available) return { updated: false, reason: 'up-to-date', latest: info.latest || '' };
     if (!dirHandle) throw new Error('Dossier de destination manquant');
 
     onStatus({ step: 'download', message: 'Téléchargement de la version ' + info.latest + '…' });
@@ -354,6 +369,23 @@
     if (!res.ok) throw new Error('Téléchargement impossible (HTTP ' + res.status + ')');
     const buf = await res.arrayBuffer();
     if (!buf || buf.byteLength < 1000) throw new Error('ZIP téléchargé invalide');
+
+    // Empreinte SHA-256 de l'asset fournie par GitHub : refuse un ZIP altere
+    // (telechargement corrompu, miroir, redirection inattendue).
+    if (info.digest) {
+      let hex = '';
+      try {
+        const hash = await crypto.subtle.digest('SHA-256', buf);
+        hex = Array.from(new Uint8Array(hash))
+          .map((b) => b.toString(16).padStart(2, '0'))
+          .join('');
+      } catch {
+        hex = '';
+      }
+      if (hex.toLowerCase() !== String(info.digest).toLowerCase()) {
+        throw new Error('ZIP téléchargé corrompu (empreinte SHA-256 différente)');
+      }
+    }
 
     onStatus({ step: 'extract', message: 'Extraction du ZIP…' });
     const entries = await unzip(buf);
@@ -373,6 +405,11 @@
     ) {
       throw new Error('Le ZIP téléchargé ne correspond pas à Twitch Clean');
     }
+    if (String(zipManifest.version || '') !== String(info.latest || '')) {
+      throw new Error(
+        'Version du ZIP (' + zipManifest.version + ') différente de la Release (' + info.latest + ')'
+      );
+    }
 
     // On n'écrit que les fichiers de l'extension (jamais de .bat/.ps1 ni de fichier inconnu).
     const allowedRoot = /^(manifest\.json|INSTALL\.txt|src\/.+|rules\/.+|icons\/.+)$/;
@@ -389,16 +426,53 @@
     });
 
     onStatus({ step: 'write', message: 'Écriture de ' + files.length + ' fichiers dans le dossier…' });
-    for (const entry of files) {
-      const parts = entry.path.split('/').filter(Boolean);
-      let dir = dirHandle;
-      for (let i = 0; i < parts.length - 1; i++) {
-        dir = await dir.getDirectoryHandle(parts[i], { create: true });
+    // Sauvegarde de l'ancien contenu avant ecriture : en cas d'echec au milieu
+    // (disque plein, permission retiree), on remet les fichiers d'origine.
+    const backups = [];
+    let writeError = null;
+    try {
+      for (const entry of files) {
+        const parts = entry.path.split('/').filter(Boolean);
+        let dir = dirHandle;
+        for (let i = 0; i < parts.length - 1; i++) {
+          dir = await dir.getDirectoryHandle(parts[i], { create: true });
+        }
+        const name = parts[parts.length - 1];
+        let oldData = null;
+        try {
+          const existing = await dir.getFileHandle(name);
+          const file = await existing.getFile();
+          oldData = new Uint8Array(await file.arrayBuffer());
+        } catch {
+          oldData = null; // nouveau fichier
+        }
+        backups.push({ dir, name, oldData });
+        const fh = await dir.getFileHandle(name, { create: true });
+        const writable = await fh.createWritable();
+        await writable.write(new Blob([entry.data]));
+        await writable.close();
       }
-      const fh = await dir.getFileHandle(parts[parts.length - 1], { create: true });
-      const writable = await fh.createWritable();
-      await writable.write(new Blob([entry.data]));
-      await writable.close();
+    } catch (err) {
+      writeError = err;
+    }
+    if (writeError) {
+      // Rollback au mieux : on restaure en ordre inverse ce qui a ete ecrit.
+      for (let i = backups.length - 1; i >= 0; i--) {
+        const b = backups[i];
+        try {
+          if (b.oldData) {
+            const fh = await b.dir.getFileHandle(b.name, { create: true });
+            const w = await fh.createWritable();
+            await w.write(new Blob([b.oldData]));
+            await w.close();
+          } else if (typeof b.dir.removeEntry === 'function') {
+            await b.dir.removeEntry(b.name);
+          }
+        } catch {
+          /* restauration impossible : on continue les autres fichiers */
+        }
+      }
+      throw writeError;
     }
 
     try {
@@ -406,6 +480,7 @@
         updateState: {
           latest: info.latest,
           url: info.url,
+          digest: info.digest || '',
           checkedAt: Date.now(),
           error: null
         }

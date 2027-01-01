@@ -9,8 +9,7 @@
   const COUNT_ATTR = 'data-twab-count';
   const STRIP_UNTIL_ATTR = 'data-twab-strip-until';
 
-  const root = document.documentElement;
-  if (!root) return;
+  let root = null;
 
   const AD_SELECTORS = [
     '[data-a-target="video-ad-countdown"]',
@@ -34,13 +33,7 @@
   let pill = null;
   const savedAudio = new Map();
 
-  try {
-    window.postMessage({ __twab: 'log', line: '[Twitch Clean] main.js actif (détection pub)' }, location.origin);
-  } catch {
-    /* ignore */
-  }
-
-  const isEnabled = () => !root.hasAttribute(DISABLED_ATTR);
+  const isEnabled = () => !!root && !root.hasAttribute(DISABLED_ATTR);
 
   function playerVideos() {
     const player = document.querySelector('[data-a-target="video-player"]');
@@ -49,6 +42,7 @@
   }
 
   function stripRemaining() {
+    if (!root) return 0;
     const raw = root.getAttribute(STRIP_UNTIL_ATTR);
     if (!raw) return 0;
     const ms = parseInt(raw, 10) - Date.now();
@@ -83,8 +77,10 @@
   function enterAd() {
     inAd = true;
     adCount += 1;
-    root.setAttribute(AD_ATTR, '');
-    root.setAttribute(COUNT_ATTR, String(adCount));
+    if (root) {
+      root.setAttribute(AD_ATTR, '');
+      root.setAttribute(COUNT_ATTR, String(adCount));
+    }
 
     for (const video of playerVideos()) {
       if (savedAudio.has(video)) continue;
@@ -96,7 +92,7 @@
 
   function exitAd() {
     inAd = false;
-    root.removeAttribute(AD_ATTR);
+    if (root) root.removeAttribute(AD_ATTR);
 
     for (const [video, state] of savedAudio) {
       try {
@@ -132,13 +128,35 @@
     }
   }
 
-  setInterval(tick, 700);
-  tick();
+  function start(rootEl) {
+    root = rootEl;
+    try {
+      window.postMessage({ __twab: 'log', line: '[Twitch Clean] main.js actif (détection pub)' }, location.origin);
+    } catch {
+      /* ignore */
+    }
 
-  const bodyObserver = new MutationObserver(() => {
-    if (!document.body) return;
-    bodyObserver.disconnect();
-    if (inAd) ensurePill();
-  });
-  bodyObserver.observe(document, { childList: true, subtree: true });
+    setInterval(tick, 700);
+    tick();
+
+    const bodyObserver = new MutationObserver(() => {
+      if (!document.body) return;
+      bodyObserver.disconnect();
+      if (inAd) ensurePill();
+    });
+    bodyObserver.observe(document, { childList: true, subtree: true });
+  }
+
+  if (document.documentElement) {
+    start(document.documentElement);
+  } else {
+    // document_start : le <html> peut ne pas encore exister.
+    const rootObserver = new MutationObserver(() => {
+      if (document.documentElement) {
+        rootObserver.disconnect();
+        start(document.documentElement);
+      }
+    });
+    rootObserver.observe(document, { childList: true, subtree: true });
+  }
 })();

@@ -9,9 +9,14 @@
   const STRIP_OFF_ATTR = 'data-twab-strip-off';
   const SKIP_MIDROLL_ATTR = 'data-twab-skip-midroll';
   const COUNT_ATTR = 'data-twab-count';
+  // Copie synchrone des reglages dans localStorage (meme origine twitch.tv) :
+  // le temps que chrome.storage.local reponde, hls.js peut deja creer le worker
+  // video ; sans cette copie il utiliserait les valeurs par defaut.
+  const SETTINGS_CACHE_KEY = '__twab_settings_v1';
 
   let lastCount = 0;
   let root = null;
+  let settings = { enabled: true, aggressive: true, strip: true, skipMidroll: false };
 
   const CSS = `
     html:not([${DISABLED_ATTR}]) [data-a-target="video-ad-countdown"],
@@ -90,11 +95,50 @@
     }).observe(el, { attributes: true, attributeFilter: [COUNT_ATTR] });
   }
 
+  function normalizeSettings(raw) {
+    const s = raw && typeof raw === 'object' ? raw : {};
+    return {
+      enabled: s.enabled !== false,
+      aggressive: s.aggressive !== false,
+      strip: s.strip !== false,
+      skipMidroll: s.skipMidroll === true
+    };
+  }
+
+  function readCachedSettings() {
+    try {
+      const raw = localStorage.getItem(SETTINGS_CACHE_KEY);
+      if (!raw) return null;
+      return normalizeSettings(JSON.parse(raw));
+    } catch {
+      return null;
+    }
+  }
+
+  function writeCachedSettings(s) {
+    try {
+      localStorage.setItem(SETTINGS_CACHE_KEY, JSON.stringify(s));
+    } catch {
+      /* stockage page indisponible */
+    }
+  }
+
+  function applyAttributes() {
+    if (!root) return;
+    root.toggleAttribute(DISABLED_ATTR, settings.enabled === false);
+    root.toggleAttribute(VAFT_OFF_ATTR, settings.aggressive === false);
+    root.toggleAttribute(STRIP_OFF_ATTR, settings.strip === false);
+    root.toggleAttribute(SKIP_MIDROLL_ATTR, settings.skipMidroll === true);
+  }
+
   async function applySettings() {
-    let enabled = true;
-    let aggressive = true;
-    let strip = true;
-    let skipMidroll = false;
+    // 1) Application synchrone du dernier etat connu (avant tout await).
+    const cached = readCachedSettings();
+    if (cached) {
+      settings = cached;
+      applyAttributes();
+    }
+    // 2) Puis confirmation par la source de verite chrome.storage.local.
     try {
       const stored = await chrome.storage.local.get({
         enabled: true,
@@ -102,36 +146,26 @@
         strip: true,
         skipMidroll: false
       });
-      enabled = stored.enabled !== false;
-      aggressive = stored.aggressive !== false;
-      strip = stored.strip !== false;
-      skipMidroll = stored.skipMidroll === true;
+      settings = normalizeSettings(stored);
+      writeCachedSettings(settings);
     } catch {
-      enabled = true;
-      aggressive = true;
-      strip = true;
-      skipMidroll = false;
+      settings = normalizeSettings(settings);
     }
-    root.toggleAttribute(DISABLED_ATTR, !enabled);
-    root.toggleAttribute(VAFT_OFF_ATTR, !aggressive);
-    root.toggleAttribute(STRIP_OFF_ATTR, !strip);
-    root.toggleAttribute(SKIP_MIDROLL_ATTR, skipMidroll);
+    applyAttributes();
 
-    chrome.storage.onChanged.addListener((changes, area) => {
-      if (area !== 'local') return;
-      if (changes.enabled) {
-        root.toggleAttribute(DISABLED_ATTR, changes.enabled.newValue === false);
-      }
-      if (changes.aggressive) {
-        root.toggleAttribute(VAFT_OFF_ATTR, changes.aggressive.newValue === false);
-      }
-      if (changes.strip) {
-        root.toggleAttribute(STRIP_OFF_ATTR, changes.strip.newValue === false);
-      }
-      if (changes.skipMidroll) {
-        root.toggleAttribute(SKIP_MIDROLL_ATTR, changes.skipMidroll.newValue === true);
-      }
-    });
+    try {
+      chrome.storage.onChanged.addListener((changes, area) => {
+        if (area !== 'local') return;
+        if (changes.enabled) settings.enabled = changes.enabled.newValue !== false;
+        if (changes.aggressive) settings.aggressive = changes.aggressive.newValue !== false;
+        if (changes.strip) settings.strip = changes.strip.newValue !== false;
+        if (changes.skipMidroll) settings.skipMidroll = changes.skipMidroll.newValue === true;
+        applyAttributes();
+        writeCachedSettings(settings);
+      });
+    } catch {
+      /* ignore */
+    }
   }
 
   function installLogCapture() {

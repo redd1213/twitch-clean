@@ -196,13 +196,6 @@
       return 'unknown';
     }
 
-    function adDurationMs(text) {
-      const m =
-        text.match(/X-TV-TWITCH-AD-POD-FILLED-DURATION="([\d.]+)"/) ||
-        text.match(/\bDURATION=([\d.]+)/);
-      return m ? (parseFloat(m[1]) || 0) * 1000 : 0;
-    }
-
     /* ------------------------------------------------------------------ */
     /* METHODE "STRIP" : remplacer les segments pub par un filler muet.   */
     /* Twitch marque les segments de contenu par ",live" dans #EXTINF ;    */
@@ -226,7 +219,7 @@
         if (lines[i].indexOf('stitched-ad') !== -1) {
           const m =
             lines[i].match(/X-TV-TWITCH-AD-POD-FILLED-DURATION="([\d.]+)"/) ||
-            lines[i].match(/\bDURATION=([\d.]+)/);
+            lines[i].match(/(?:^|,)DURATION=([\d.]+)/);
           if (m) duration = parseFloat(m[1]) || 0;
         }
       }
@@ -308,10 +301,32 @@
           channel,
           resolution: attrs.RESOLUTION,
           frameRate: attrs['FRAME-RATE'] || '',
-          codecs: attrs.CODECS || ''
+          codecs: attrs.CODECS || '',
+          at: Date.now()
         };
         variantIndex[url] = info;
         variantIndex[url.split('?')[0]] = info;
+      }
+    }
+
+    // Purge les index de chaines quittee (navigation SPA Twitch) pour borner
+    // la memoire du content script sur une longue session.
+    function pruneCaches() {
+      const now = Date.now();
+      const maxAge = 1800000;
+      for (const key in variantIndex) {
+        const info = variantIndex[key];
+        if (!info || now - (info.at || 0) > maxAge) delete variantIndex[key];
+      }
+      for (const key in streams) {
+        const entry = streams[key];
+        if (!entry || now - (entry.at || 0) > maxAge) delete streams[key];
+      }
+      if (adSegments.size > 400) {
+        const ttl = cfg.adSegmentTtl || 300000;
+        adSegments.forEach((at, key) => {
+          if (now - at > ttl) adSegments.delete(key);
+        });
       }
     }
 
@@ -327,6 +342,9 @@
         const attrs = parseAttributes(lines[i].slice(lines[i].indexOf(':') + 1));
         if (!attrs.RESOLUTION) continue;
         if (strict && attrs.RESOLUTION !== target.resolution) continue;
+        // En correspondance exacte, un codec different (H.264 <-> HEVC) provoque
+        // une erreur de decodage en plein flux : on l'exclut au lieu de le penaliser.
+        if (strict && target.codecs && attrs.CODECS && attrs.CODECS !== target.codecs) continue;
         const [w, h] = String(attrs.RESOLUTION).split('x').map(Number);
         const diff = Math.abs((w || 0) * (h || 0) - targetArea);
         const sameRate = target.frameRate && attrs['FRAME-RATE'] === target.frameRate ? -1 : 0;
@@ -505,10 +523,7 @@
           const probeText = await probeResponse.text();
           if (hasAds(probeText)) {
             // Pas de log par type : le bilan de la vague est logue une fois.
-            if (stats) {
-              stats.ads++;
-              stats.types.push(playerType);
-            }
+            if (stats) stats.ads++;
             return null;
           }
         }
@@ -559,7 +574,7 @@
       while (waves < maxWaves) {
         waves++;
         const remaining = Math.max(300, budget - (Date.now() - started));
-        const waveStats = { ads: 0, types: [] };
+        const waveStats = { ads: 0 };
         const result = await new Promise((resolve) => {
           const promises = cfg.playerTypes.map((playerType) =>
             withTimeout(
@@ -657,10 +672,7 @@
 
         if (hasAds(variantText)) {
           // Pas de log par type : le bilan de la vague est logue une fois.
-          if (stats) {
-            stats.ads++;
-            stats.types.push(playerType);
-          }
+          if (stats) stats.ads++;
           return null;
         }
         return { text: variantText, variantUrl, playerType };
@@ -690,7 +702,7 @@
         for (let i = 0; i < size; i++) subset.push(pool[(offset + i) % pool.length]);
         types = subset;
       }
-      const stats = { ads: 0, types: [] };
+      const stats = { ads: 0 };
       const clean = await firstClean(
         types.map((playerType) =>
           withTimeout(
@@ -731,14 +743,6 @@
       } catch {
         return null;
       }
-    }
-
-    function hasLiveSegments(text) {
-      const lines = text.split(/\r?\n/);
-      for (let i = 0; i < lines.length; i++) {
-        if (lines[i].startsWith('#EXTINF') && lines[i].includes(',live')) return true;
-      }
-      return false;
     }
 
     // Mode experimental "sauter le mid-roll" : retire un bloc de segments pub
@@ -1079,6 +1083,8 @@
           const entry = streams[channel] || (streams[channel] = { usherParams: '', apiV2: false });
           entry.usherParams = parsed.search;
           entry.apiV2 = parsed.pathname.includes('/api/v2/');
+          entry.at = Date.now();
+          pruneCaches();
 
           // Substitution au niveau du manifeste racine : le lecteur ne voit
           // qu'une seule session (la propre), donc plus de melange de variantes
@@ -1126,7 +1132,16 @@
         }
 
         const noQuery = clean.split('?')[0];
-        if (noQuery.endsWith('.m3u8') && (variantIndex[clean] || variantIndex[noQuery])) {
+        const knownVariant = noQuery.endsWith('.m3u8')
+          ? variantIndex[clean] || variantIndex[noQuery]
+          : null;
+        if (knownVariant) {
+          // Session active : on garde son index et son entree "streams" vivants
+          // pour qu'une longue diffusion ne soit jamais purgee en plein episode.
+          const nowAt = Date.now();
+          knownVariant.at = nowAt;
+          const activeStream = streams[knownVariant.channel];
+          if (activeStream) activeStream.at = nowAt;
           const response = await deps.fetch(clean);
           if (response.status !== 200) return response;
           const text = await response.clone().text();
@@ -1164,12 +1179,28 @@
 
     self.addEventListener('message', (event) => {
       const data = event.data;
-      if (!data || !data.__twabGqlResult) return;
+      if (!data) return;
+      if (data.__twabCfg) {
+        // Mise a jour a chaud des reglages (popup) sans recharger la page.
+        try {
+          Object.assign(cfg, data.__twabCfg);
+        } catch {}
+        try {
+          event.stopImmediatePropagation();
+        } catch {}
+        return;
+      }
+      if (!data.__twabGqlResult) return;
       const resolve = pendingGql.get(data.__twabGqlResult.id);
       if (resolve) {
         pendingGql.delete(data.__twabGqlResult.id);
         resolve(data.__twabGqlResult);
       }
+      // Message interne : le code Twitch (listener enregistre apres le notre)
+      // ne doit pas le recevoir.
+      try {
+        event.stopImmediatePropagation();
+      } catch {}
     });
 
     function gql(channel, playerType, anonymous) {
@@ -1191,15 +1222,28 @@
 
     const engine = engineFactory(cfg, { fetch: realFetch, gql, log });
 
+    // Le lecteur peut appeler fetch avec une chaine, un Request ou un URL :
+    // on normalise pour ne jamais laisser passer un segment pub.
+    function inputUrl(input) {
+      if (typeof input === 'string') return input;
+      if (input && typeof input === 'object') {
+        if (typeof input.url === 'string') return input.url; // Request
+        if (typeof input.href === 'string') return input.href; // URL
+      }
+      return '';
+    }
+
     self.fetch = function (url, init) {
-      if (typeof url === 'string') {
-        if (engine.isAdSegment(url)) {
+      if (cfg.vaftOff) return realFetch(url, init);
+      const u = inputUrl(url);
+      if (u) {
+        if (engine.isAdSegment(u)) {
           const filler = engine.adFiller();
           if (filler) return Promise.resolve(filler);
         }
-        if (engine.looksLikePlaylist(url)) {
+        if (engine.looksLikePlaylist(u)) {
           return engine
-            .handle(url)
+            .handle(u)
             .then((response) => response || realFetch(url, init))
             .catch(() => realFetch(url, init));
         }
@@ -1214,19 +1258,46 @@
   /* THREAD PRINCIPAL : capture du hash GQL + moteur page                 */
   /* ================================================================== */
 
-  function isVaftDisabled() {
-    return document.documentElement.hasAttribute(VAFT_OFF_ATTR);
-  }
-
   const STRIP_OFF_ATTR = 'data-twab-strip-off';
   const SKIP_MIDROLL_ATTR = 'data-twab-skip-midroll';
+  const DISABLED_ATTR = 'data-twab-disabled';
+
+  // Interrupteur maitre "Activer le bloqueur" : desactive tout (SSAI, strip,
+  // saut de mid-roll, mute) en plus des regles reseau coupees par background.js.
+  function isMasterDisabled() {
+    try {
+      return !!(document.documentElement && document.documentElement.hasAttribute(DISABLED_ATTR));
+    } catch {
+      return false;
+    }
+  }
+
+  function isVaftDisabled() {
+    try {
+      return (
+        !document.documentElement ||
+        document.documentElement.hasAttribute(VAFT_OFF_ATTR) ||
+        document.documentElement.hasAttribute(DISABLED_ATTR)
+      );
+    } catch {
+      return false;
+    }
+  }
 
   function isStripDisabled() {
-    return document.documentElement.hasAttribute(STRIP_OFF_ATTR);
+    try {
+      return !document.documentElement || document.documentElement.hasAttribute(STRIP_OFF_ATTR);
+    } catch {
+      return true;
+    }
   }
 
   function isSkipMidrollEnabled() {
-    return document.documentElement.hasAttribute(SKIP_MIDROLL_ATTR);
+    try {
+      return !!document.documentElement && document.documentElement.hasAttribute(SKIP_MIDROLL_ATTR);
+    } catch {
+      return false;
+    }
   }
 
   const nativeFetch = window.fetch.bind(window);
@@ -1259,7 +1330,9 @@
       body.extensions.persistedQuery.sha256Hash;
     if (hash) state.hash = hash;
 
-    const keep = ['client-id', 'authorization', 'client-integrity', 'client-version', 'client-session-id', 'x-device-id'];
+    // Jamais d'authorization ni de client-integrity : inutiles (toujours exclus
+    // des requetes de secours) et sensibles.
+    const keep = ['client-id', 'client-version', 'client-session-id', 'x-device-id'];
     for (const name of keep) {
       let value = null;
       try {
@@ -1282,11 +1355,9 @@
     };
 
     if (!anonymous) {
-      // On garde client-id / client-version / x-device-id, mais pas
-      // authorization ni client-integrity : rejoues hors de leur requete
-      // d'origine, ils declenchent des pubs ciblees ou un HTTP 403.
+      // On rejoue uniquement les en-tetes non sensibles captures
+      // (client-id, client-version, client-session-id, x-device-id).
       for (const name of Object.keys(state.headers)) {
-        if (name === 'authorization' || name === 'client-integrity') continue;
         headers[name] = state.headers[name];
       }
     }
@@ -1344,11 +1415,20 @@
     }
   }
 
+  // Le lecteur peut appeler fetch avec une chaine, un Request ou un URL.
+  function inputUrl(input) {
+    if (typeof input === 'string') return input;
+    if (input && typeof input === 'object') {
+      if (typeof input.url === 'string') return input.url; // Request
+      if (typeof input.href === 'string') return input.href; // URL
+    }
+    return '';
+  }
+
   window.fetch = function (input, init) {
     if (isVaftDisabled()) return nativeFetch.apply(this, arguments);
     try {
-      const url =
-        typeof input === 'string' ? input : input && typeof input.url === 'string' ? input.url : '';
+      const url = inputUrl(input);
 
       CFG.stripAds = !isStripDisabled();
       CFG.skipMidrollAds = isSkipMidrollEnabled();
@@ -1403,6 +1483,46 @@
     return null;
   }
 
+  const wrappedWorkers = new Set();
+
+  function currentWorkerCfg() {
+    const masterOff = isMasterDisabled();
+    return {
+      vaftOff: isVaftDisabled(),
+      stripAds: !masterOff && !isStripDisabled(),
+      skipMidrollAds: !masterOff && isSkipMidrollEnabled()
+    };
+  }
+
+  // Propage un changement de reglage (popup) aux workers video deja interceptes :
+  // sans cela, "Ecran noir" / "Sauter les mid-roll" / l'interrupteur maitre
+  // n'etaient pris en compte qu'apres un F5.
+  function broadcastConfig() {
+    if (!wrappedWorkers.size) return;
+    const msg = { __twabCfg: currentWorkerCfg() };
+    for (const worker of wrappedWorkers) {
+      try {
+        worker.postMessage(msg);
+      } catch {
+        /* worker termine */
+      }
+    }
+  }
+
+  function watchSettings() {
+    try {
+      const rootEl = document.documentElement;
+      if (!rootEl || typeof MutationObserver !== 'function') return;
+      const obs = new MutationObserver(() => broadcastConfig());
+      obs.observe(rootEl, {
+        attributes: true,
+        attributeFilter: [DISABLED_ATTR, VAFT_OFF_ATTR, STRIP_OFF_ATTR, SKIP_MIDROLL_ATTR]
+      });
+    } catch {
+      /* ignore */
+    }
+  }
+
   function installWorkerHook() {
     const BaseWorker = window.Worker;
     if (!BaseWorker) return;
@@ -1415,6 +1535,7 @@
         } catch {}
       }
       blobUrls.length = 0;
+      wrappedWorkers.clear();
     });
 
     const WrappedWorker = class Worker extends BaseWorker {
@@ -1432,7 +1553,11 @@
         }
 
         if (isVaftDisabled()) {
-          LOG('worker Twitch laissé intact (mode agressif désactivé)');
+          LOG(
+            'worker Twitch laissé intact (' +
+              (isMasterDisabled() ? 'bloqueur désactivé' : 'mode agressif désactivé') +
+              ')'
+          );
           super(url, options);
           return;
         }
@@ -1447,6 +1572,7 @@
         let blobUrl;
         try {
           const workerCfg = Object.assign({}, CFG, {
+            vaftOff: false,
             stripAds: !isStripDisabled(),
             skipMidrollAds: isSkipMidrollEnabled()
           });
@@ -1468,6 +1594,7 @@
         }
 
         super(blobUrl, options);
+        wrappedWorkers.add(this);
 
         this.addEventListener('message', async (event) => {
           const data = event.data;
@@ -1499,5 +1626,7 @@
   }
 
   installWorkerHook();
+  if (document.documentElement) watchSettings();
+  else document.addEventListener('DOMContentLoaded', watchSettings, { once: true });
   LOG('moteur SSAI prêt (mode agressif)');
 })();
