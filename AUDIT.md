@@ -1,7 +1,10 @@
-# Audit - Twitch Clean 1.2.19
+# Audit - Twitch Clean 1.2.20
 
-Audit réalisé sur le code du dossier `twitch-clean` (extension MV3, locale, non publiée).
-Périmètre : `manifest.json`, `rules/ads.json`, `src/*.js`, `src/*.html/css`, tests.
+Audit réalisé sur le code du dossier `twitch-clean` (extension MV3 locale,
+publiée sur GitHub `redd1213/twitch-clean` ; dernière Release publique auditée :
+v1.2.19 ; correctifs de l'audit : v1.2.20, locale tant qu'elle n'est pas publiée).
+Périmètre : `manifest.json`, `rules/ads.json`, `src/*.js`, `src/*.html/css`, tests,
+`make-zip.ps1`, `verify-checksums.ps1`, `Twitch-Clean.bat`, `Twitch-Clean-Update.ps1`.
 
 ---
 
@@ -14,12 +17,13 @@ Périmètre : `manifest.json`, `rules/ads.json`, `src/*.js`, `src/*.html/css`, t
 | Justesse du blocage réseau | Bon |
 | Justesse du contournement SSAI | Correct, avec limites assumées |
 | Robustesse / ressources | Corrigé sur les points critiques |
-| Tests | 9/9 (simulation Node du moteur) |
-| Distribution | Non prêt pour un store (permissions larges, fichiers de dev inclus) |
+| Tests | 30/30 (simulation Node du moteur, mise à jour, worker, interrupteur maître) |
+| Distribution | Installation hors store (dossier local + mises à jour GitHub) ; 4 `host_permissions` |
+| Audit v1.2.20 | 0 critique, 0 haute, 4 moyennes, 9 faibles/hygiène — corrigées (§8) |
 
-Verdict : **utilisable en usage personnel**, pas encore au niveau d'une extension
-publiée. Les deux risques principaux sont (a) la fragilité de l'API Twitch et
-(b) le silence en cas d'échec de détection — désormais couverts par des logs.
+Verdict : **utilisable en usage personnel**, pas destiné à un store. Les deux
+risques principaux sont (a) la fragilité de l'API Twitch et (b) le silence en cas
+d'échec de détection — désormais couverts par des logs.
 
 ---
 
@@ -649,9 +653,11 @@ Release n'est publiée sans test réel de l'utilisateur.
   le contexte JS de la page. C'est indispensable pour détourner `Worker`/`fetch`.
   Une page Twitch compromise pourrait lire les logs postés sur `window` (noms de
   chaînes, statuts HTTP) — pas de secret.
-- **En-têtes sensibles** : `authorization` est capturé en mémoire et renvoyé
-  uniquement à `https://gql.twitch.tv/gql`. Jamais persisté, jamais loggé (on ne
-  logge que les noms d'en-têtes).
+- **En-têtes sensibles** : depuis la 1.2.20, `authorization` et
+  `client-integrity` ne sont **plus capturés du tout** (ni stockés, ni rejoués).
+  Seuls `client-id`, `client-version`, `client-session-id` et `x-device-id` sont
+  mémorisés en mémoire de page pour le token de secours. Jamais persistés, jamais
+  loggés (on ne logge que les noms d'en-têtes).
 
 ## 4. Vie privée
 
@@ -689,6 +695,10 @@ node test/worker-hook.test.js
 [16] applyUpdate : ZIP etranger refuse sans rien ecrire : true
 [17] anti-matraquage : backoff 1-2-3 s, types en rotation, log unique : true
 [18] 100% pub : aucun segment pub sur le reseau (filler local) : true
+[19] updater : erreur reseau, empreinte SHA-256 et version ZIP verifiees : true
+[20] worker : Request/URL interceptes + config a chaud : true
+[21] codec different refuse en correspondance exacte : true
+[22] interrupteur maitre : SSAI coupe + ruleset DNR + permissions reduites : true
 ```
 
 Ce que les tests ne couvrent pas : le comportement réel du worker Twitch, les
@@ -701,7 +711,8 @@ lecteur. Ces points ne sont vérifiables que dans le navigateur.
    pub n'est détectée. Les logs permettent de l'identifier (aucun
    `pub détectée`).
 2. **Tokens de secours** : Twitch peut exiger un header `Client-Integrity` lié à
-   la requête d'origine ; réutilisé tel quel, il peut renvoyer 403.
+   la requête d'origine ; il n'est volontairement pas rejoué (risque de pub
+   ciblée/403), les types concernés peuvent donc renvoyer 403 sans repli propre.
 3. **Retour de pub** : pas de rechargement du lecteur en fin de pub (contrairement
    à vaft), donc un possible saut/buffer de quelques secondes au retour.
 4. **Embeds** : non couverts (`all_frames` désactivé).
@@ -710,8 +721,103 @@ lecteur. Ces points ne sont vérifiables que dans le navigateur.
 
 ## 7. Recommandations avant publication
 
-1. Réduire `host_permissions` au strict nécessaire.
-2. Retirer `test/`, `make-icons.ps1` du paquet.
+1. ~~Réduire `host_permissions` au strict nécessaire.~~ Fait en 1.2.20 (4 entrées).
+2. Retirer `test/`, `make-icons.ps1` du paquet (le ZIP ne les inclut déjà pas).
 3. Ajouter une politique de confidentialité (logs locaux, aucun envoi).
 4. Versionner et documenter la technique (CGU Twitch).
 5. Envisager un `all_frames` contrôlé pour les embeds.
+
+---
+
+## 8. Audit v1.2.20 — constats et corrections
+
+Méthode : revue de code en lecture seule de la v1.2.19, contrôles automatiques
+(`node --check` sur 8 fichiers, validation `manifest.json`/`rules/ads.json`,
+grep `eval`/`innerHTML`/`document.write`/`postMessage('*')`/`http://`/TODO,
+`verify-checksums.ps1`, 26 tests Node), puis corrections et nouveaux tests.
+
+### Synthèse des constats
+
+| # | Gravité | Constat (v1.2.19) | État v1.2.20 |
+| --- | --- | --- | --- |
+| 1 | Moyenne | « Activer le bloqueur » n'arrêtait ni `hls.js` (SSAI/strip/worker) ni les règles DNR ; seul `data-twab-vaft-off` était lu | Corrigé : `data-twab-disabled` lu par `hls.js` (`isVaftDisabled`/`isMasterDisabled`), règles DNR désactivées par `background.js` (`disableRulesetIds`/`enableRulesetIds`), config poussée aux workers existants |
+| 2 | Moyenne | Échec réseau de mise à jour testé après `!info.available` → affiché « À jour » au lieu de l'erreur | Corrigé : `if (info.error) throw` avant `if (!info.available)` ; popup priorise l'erreur |
+| 3 | Moyenne | Hook `self.fetch` du worker seulement pour les URLs `string` ; `fetch(Request)`/`fetch(URL)` échappait à l'interception | Corrigé : `inputUrl()` (string / `Request.url` / `URL.href`) dans le worker et la page ; test `[20]` |
+| 4 | Moyenne | Réglages figés dans le worker + course au démarrage (`chrome.storage.local.get` asynchrone) | Corrigé : `broadcastConfig()` sur mutation des attributs `data-twab-*` (message `__twabCfg` → `Object.assign(cfg, ...)`), cache synchrone `localStorage` dans `isolated.js` ; test `[20]` |
+| 5 | Faible/moyen | Badge `MAJ` global masqué sur les onglets Twitch par le badge par onglet (`tabId` prime) | Corrigé : `applyTabBadge()` recalcule chaque onglet connu à partir de `updateAvailable` |
+| 6 | Faible | Popup sur onglet non-Twitch : `tab.url` absent sans permission `tabs` → « Scripts : inactifs » + bouton Injecter inutile | Corrigé : hôte analysé via `new URL()`, message « Ouvre un onglet Twitch.tv pour tester. » |
+| 7 | Moyenne (chaîne d'appro) | ZIP de mise à jour sans vérification d'intégrité ni rollback ; `.bat`/`.ps1` téléchargeaient sans contrôle | Corrigé : contrôle du `digest` SHA-256 GitHub (`crypto.subtle` côté extension, `Get-FileHash` côté scripts), version du manifeste = version de la Release, sauvegarde + rollback en cas d'échec d'écriture ; tests `[19]` ; vérifié en réel sur la Release v1.2.19 (hash et version conformes) |
+| 8 | Faible | Durcissement ZIP : `:` autorisé, pas de plafond d'entrées/taille totale, `parseRelease` acceptait n'importe quel `.zip` en repli, version du ZIP non comparée | Corrigé : noms Windows interdits (`: * ? " < > |`, point/espace final), max 500 entrées, 20 Mo/fichier et 60 Mo au total, asset au nom fixe uniquement, version comparée ; test `[14]`/`[19]` |
+| 9 | Faible | 15 `host_permissions` dont 10 domaines publicitaires inutiles pour des règles `block` | Corrigé : 4 entrées (`api.github.com`, dépôt, `*.githubusercontent.com`, `*.twitch.tv`) ; test `[22]` |
+| 10 | Faible | `findVariant` strict : codec différent (H.264/HEVC) seulement pénalisé → risque d'erreur 3000 | Corrigé : codecs différents exclus en correspondance exacte ; test `[21]` |
+| 11 | Faible | `authorization`/`client-integrity` capturés puis toujours exclus par `mainGql` (code mort + en-têtes sensibles en mémoire) | Corrigé : plus capturés ; doc mise à jour |
+| 12 | Faible | `main.js` abandonnait si `<html>` absent ; code mort (`adDurationMs`, `hasLiveSegments`) ; caches `variantIndex`/`streams`/`adSegments` non purgés ; `Type` de vague non utilisé ; `spade.twitch.tv` non bloqué ; `onMessage` sans contrôle de l'expéditeur | Corrigé : attente de `<html>` par `MutationObserver` comme `isolated.js` ; code mort retiré ; `pruneCaches()` (30 min, rafraîchi pour la chaîne active, `adSegments` purgé au-delà de 400 entrées) ; `spade.twitch.tv` bloqué (règle 7) ; `twab:update-result` ignoré s'il vient d'un onglet |
+| 13 | Opérationnel | Jusqu'à 10 types × 2 vagues GQL au démarrage → risque de rate-limit | Non modifié (comportement voulu pour trouver une session propre) ; atténuation existante pendant les pods (backoff 1-2-3 s) |
+
+### Détail des correctifs notables
+
+- **Interrupteur maître** : `background.js` écoute `chrome.storage.onChanged`
+  (`enabled`) et appelle `updateEnabledRulesets` avec les bons paramètres
+  (`disableRulesetIds`/`enableRulesetIds: ['ads']`) ; au démarrage du service
+  worker, `syncEnabledSetting()` réapplique l'état stocké. Côté page,
+  `isVaftDisabled()` renvoie vrai si `data-twab-vaft-off` **ou**
+  `data-twab-disabled` ; `hls.js` n'installe pas de hook pour les nouveaux
+  workers et pousse `vaftOff: true` aux workers existants. `main.js` retire la
+  pastille et rend le son via son tick (700 ms). Rollback : désactiver le
+  réglage dans le popup ; pour un worker déjà construit avant le changement,
+  un F5 reste nécessaire (les nouveaux workers ne sont plus interceptés).
+- **Badge** : `updateAvailable` global + `counts` par onglet ; tout changement
+  de `updateAvailable` recalcule le texte de chaque onglet ; un compteur qui
+  arrive pendant une MAJ affiche `MAJ`.
+- **Updater** : `parseRelease` ne retient que l'asset `twitch-clean.zip` et
+  extrait `digest` (`sha256:<64 hex>`) ; `applyUpdate` vérifie l'empreinte avant
+  extraction, refuse un manifeste de version différente de `info.latest`,
+  sauvegarde chaque fichier existant puis restaure en ordre inverse en cas
+  d'erreur d'écriture. `unzip` limite à 500 entrées, 20 Mo par fichier, 60 Mo
+  au total ; `safeEntryPath` refuse `: * ? " < > |` et les noms finissant par
+  un point ou une espace.
+- **Scripts Windows** : `Twitch-Clean.bat` et `Twitch-Clean-Update.ps1`
+  interrogent `releases/latest` (API GitHub), exigent la présence du `digest`
+  SHA-256, comparent `Get-FileHash`, vérifient que le manifeste extrait porte
+  la version du tag, et copient `manifest.json` en dernier. Syntaxe des deux
+  scripts validée (`[scriptblock]::Create`) ; logique API + hash + version
+  validée sur la Release v1.2.19 réelle.
+- **Caches** : `variantIndex` et `streams` portent un horodatage `at` ; purge
+  au-delà de 30 min lors d'une requête racine, mais l'entrée de la chaîne en
+  cours (variante ou stream) est rafraîchie à chaque poll pour ne jamais être
+  purgée pendant une longue diffusion. `adSegments` est purgé de ses entrées
+  expirées au-delà de 400 clés.
+
+### Vérifications v1.2.20
+
+- `node --check` : OK sur `background.js`, `updater.js`, `popup.js`, `update.js`,
+  `isolated.js`, `main.js`, `hls.js`, `test/worker-hook.test.js`.
+- `node test/worker-hook.test.js` : **30/30** (dont `[19]`, `[20]`, `[21]`, `[22]`).
+- `verify-checksums.ps1` : 16 fichiers, `Integrite OK` après mise à jour.
+- `Twitch-Clean.bat` / `Twitch-Clean-Update.ps1` : syntaxe OK.
+- Validation réelle de la Release v1.2.19 via l'API : `digest` présent et
+  identique au ZIP téléchargé (SHA-256), version du manifeste = tag `v1.2.19`.
+- **Validation réelle en navigateur (01/01/2027, Brave 159.1.101.68,
+  `--load-extension`, headless=new, profil neuf)** :
+  - extension v1.2.20 chargée : `manifest.version = 1.2.20`, 4 `host_permissions` ;
+  - rulesets DNR : `["ads"]` par défaut → `[]` après `chrome.storage.local.set({enabled:false})`
+    → `["ads"]` après remise à `true` (les bonnes propriétés
+    `disableRulesetIds`/`enableRulesetIds` fonctionnent) ;
+  - `https://www.twitch.tv/directory` : style injecté, cache
+    `localStorage.__twab_settings_v1` écrit (`enabled:true,…`), bascule
+    `enabled:false` → attribution `data-twab-disabled` + cache mis à jour,
+    retour à `true` → attribut retiré ;
+  - popup ouvert sur un onglet non-Twitch : « Ouvre un onglet Twitch.tv pour
+    tester. » (plus de faux « Scripts : inactifs »), `update-text` =
+    « À jour (version 1.2.20). » ;
+  - chaîne réelle `https://www.twitch.tv/defendintelligence` : logs
+    `content script isolé prêt (v1.2.20)`, `hook window.Worker installé`,
+    `moteur SSAI prêt`, 2 × `worker vidéo intercepté`, puis
+    `encodings propres via site-ios (1024 ms)` ; lecture 1280×720
+    (`paused:false`, 19 s sans blocage, aucune pub) ; à chaud
+    `strip:false, skipMidroll:true` → `data-twab-strip-off`,
+    `data-twab-skip-midroll` ; `enabled:false` → `data-twab-disabled` + rulesets
+    `[]`, la vidéo continue sans mute ; retour aux réglages par défaut →
+    rulesets `["ads"]`. Aucune erreur JS.
+  - Rollback si besoin : désactiver « Activer le bloqueur » dans le popup (ou
+    republier la v1.2.19).

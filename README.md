@@ -2,14 +2,15 @@
 
 Extension Chrome / Brave (Manifest V3) qui nettoie Twitch :
 
-- **Bloque** les domaines publicitaires et de pistage chargés par Twitch (Amazon Ads, DoubleClick, Criteo, Taboola…) via `declarativeNetRequest`.
+- **Bloque** les domaines publicitaires et de pistage chargés par Twitch (Amazon Ads, DoubleClick, Criteo, Taboola…) et la télémétrie `spade.twitch.tv` via `declarativeNetRequest`.
 - **Contourne le SSAI (expérimental)** : intercepte le Web Worker vidéo de Twitch, détecte les pubs dans le manifeste HLS et substitue une playlist « propre » obtenue avec un autre type de lecteur (`channel_home_live`, `dashboard`, `site`, `site-ios`, `frontpage`, `popout`, `embed`, `mobile_web`, `autoplay`, `picture-by-picture`).
 - **Coupe le son** automatiquement dès qu'une pub est détectée et affiche une pastille « Publicité — son coupé ».
 - **Écran noir (expérimental)** : si aucune source propre n'existe, les segments publicitaires sont remplacés par un filler muet (méthode « strip »).
 - **Sauter les pubs mid-roll (expérimental, désactivé par défaut)** : retire le bloc pub d'une playlist quand le direct suit (MEDIA-SEQUENCE avancée), pour reprendre sans écran noir.
 - **Masque** les bannières et compteurs publicitaires de l'interface.
 - **Compteur** de pubs traitées par onglet (badge sur l'icône) + interrupteurs on/off dans le popup.
-- **Mise à jour en un clic** : l'extension vérifie GitHub Releases, affiche une pastille `MAJ` et un bouton **Mettre à jour** dans le popup (ou une notification Windows), télécharge la dernière version, l'écrit dans son dossier et se recharge toute seule.
+- **Interrupteur maître** : « Activer le bloqueur » coupé, plus rien n'agit (règles réseau désactivées, contournement SSAI, écran noir, saut de mid-roll et mute arrêtés) — sans recharger la page.
+- **Mise à jour en un clic** : l'extension vérifie GitHub Releases, affiche une pastille `MAJ` et un bouton **Mettre à jour** dans le popup (ou une notification Windows), télécharge la dernière version, vérifie son empreinte SHA-256 publiée par GitHub, l'écrit dans son dossier (avec retour arrière en cas d'échec) et se recharge toute seule.
 
 Aucune donnée ne quitte ton navigateur : tout tourne en local, pas de serveur, pas de compte.
 
@@ -61,9 +62,9 @@ Activé par défaut. Fonctionnement :
 3. **Dès le manifeste racine** (liste des variantes), l'extension demande un
    **token anonyme** `PlaybackAccessToken` avec un autre `playerType`, récupère
    le manifeste correspondant, et vérifie qu'une de ses variantes est propre.
-   (Rejouer les en-têtes `authorization` / `client-integrity` de la page renvoie
-   une session publicitaire ciblée, voire un 403 : ils ne sont utilisés qu'en
-   second recours, et `client-integrity` est toujours exclu.)
+   (Les en-têtes sensibles `authorization` et `client-integrity` de la page ne
+   sont **jamais** capturés ni rejoués : seuls `client-id`, `client-version`,
+   `client-session-id` et `x-device-id` sont réutilisés pour le token de secours.)
 4. Si oui, **tout le manifeste racine est remplacé** par celui de la session
    propre : le lecteur ne voit qu'une seule session, donc plus de mélange de
    variantes entre deux sessions (ce mélange provoquait l'**erreur 4000**).
@@ -150,28 +151,36 @@ jour X disponible — cliquez ici » (ouvre `src/update.html`) et bandeau dans l
 popup avec le bouton **Mettre à jour** (le bouton **Vérifier les mises à jour**
 force la vérification immédiate sans attendre).
 Au clic : l'extension demande **une seule fois** le dossier TwitchClean (celui
-qui contient `manifest.json`, mémorisé ensuite dans IndexedDB), télécharge le
-ZIP de la Release, l'extrait (décompression `DecompressionStream`, CRC vérifié,
-chemins filtrés contre le Zip Slip, seuls `manifest.json`, `INSTALL.txt`, `src`,
-`rules`, `icons` sont écrits, `manifest.json` en dernier), puis appelle
-`chrome.runtime.reload()`. Le service worker recharge alors les onglets Twitch
-ouverts pour injecter le nouveau code. En cas de refus du dossier ou de
-téléchargement bloqué, un message d'erreur s'affiche dans le popup et la
-version actuelle reste intacte.
+qui contient `manifest.json`, mémorisé ensuite dans IndexedDB), récupère la
+Release via l'API GitHub, **vérifie l'empreinte SHA-256 du ZIP** fournie par
+GitHub (`digest` de l'asset `twitch-clean.zip`), télécharge le ZIP, l'extrait
+(décompression `DecompressionStream`, CRC vérifié, nombre et taille des
+entrées plafonnés, chemins filtrés contre le Zip Slip et les noms Windows
+interdits, seuls `manifest.json`, `INSTALL.txt`, `src`, `rules`, `icons` sont
+écrits), vérifie que la version du manifeste embarqué correspond à la Release,
+sauvegarde les anciens fichiers et **revient en arrière** si une écriture
+échoue, `manifest.json` en dernier, puis appelle `chrome.runtime.reload()`.
+Une panne réseau est affichée comme une erreur (jamais comme « À jour »). Le
+service worker recharge alors les onglets Twitch ouverts pour injecter le
+nouveau code. En cas de refus du dossier ou de téléchargement bloqué, un
+message d'erreur s'affiche dans le popup et la version actuelle reste intacte.
 
-**Mise à jour (un double-clic)** : `Twitch-Clean.bat` télécharge le dernier
-`twitch-clean.zip` depuis [GitHub](https://github.com/redd1213/twitch-clean/releases/latest),
-remplace les fichiers dans `%LOCALAPPDATA%\TwitchClean`, et l'extension se
-recharge d'elle-même à la prochaine page Twitch (sinon : Actualiser dans
-`brave://extensions`).
+**Mise à jour (un double-clic)** : `Twitch-Clean.bat` interroge l'API GitHub,
+télécharge `twitch-clean.zip` depuis [GitHub](https://github.com/redd1213/twitch-clean/releases/latest),
+**vérifie son empreinte SHA-256 et la version du manifeste**, remplace les
+fichiers dans `%LOCALAPPDATA%\TwitchClean` (`manifest.json` en dernier), et
+l'extension se recharge d'elle-même à la prochaine page Twitch (sinon :
+Actualiser dans `brave://extensions`).
 
 **Mises à jour automatiques** : le script installe une tâche planifiée Windows
 `TwitchCleanUpdate` (toutes les heures, silencieuse) qui lance
-`%LOCALAPPDATA%\TwitchClean\Twitch-Clean-Update.ps1`. Elle télécharge la
-dernière Release si la version a changé, remplace `manifest.json`, `src`,
-`rules`, `icons` et `INSTALL.txt`, puis l'extension se recharge seule via
-`background.js` à la prochaine page Twitch (sinon bouton Actualiser dans
-`brave://extensions`). Journal : `%LOCALAPPDATA%\TwitchClean\update.log`.
+`%LOCALAPPDATA%\TwitchClean\Twitch-Clean-Update.ps1`. Elle interroge l'API
+GitHub, vérifie l'empreinte SHA-256 du ZIP et la version, télécharge la
+dernière Release si la version a changé, remplace `src`, `rules`, `icons`,
+`INSTALL.txt`, `Twitch-Clean-Update.ps1` puis `manifest.json` en dernier, et
+l'extension se recharge seule via `background.js` à la prochaine page Twitch
+(sinon bouton Actualiser dans `brave://extensions`). Journal :
+`%LOCALAPPDATA%\TwitchClean\update.log`.
 
 **Si Windows bloque `Twitch-Clean.bat`** (« fichier potentiellement dangereux »,
 « accès refusé ») : télécharge `Twitch-Clean.txt` depuis la Release et
@@ -265,8 +274,42 @@ et remplacés par le filler (test 6), que même une playlist 100 % pub ne laisse
 partir aucun segment pub sur le réseau (tests 6 bis et 18), le saut de mid-roll
 (test 12), la mise à jour en un clic (tests 14 à 16 : versions, Release GitHub,
 ZIP, chemins sûrs, `applyUpdate` avec `manifest.json` écrit en dernier et ZIP
-étranger refusé) et l'anti-matraquage pendant un pod (test 17 : backoff 1-2-3 s,
-types en rotation, log unique).
+étranger refusé), l'anti-matraquage pendant un pod (test 17 : backoff 1-2-3 s,
+types en rotation, log unique), la vérification d'erreur réseau / SHA-256 /
+version du ZIP (test 19), l'interception `fetch(Request)` / `fetch(URL)` et la
+mise à jour à chaud des réglages du worker (test 20), le refus d'un codec
+différent en correspondance exacte (test 21) et l'interrupteur maître avec les
+permissions réduites (test 22). Total : **30 tests**.
+
+## Nouveautés v1.2.20 (suite à audit)
+
+- **« Activer le bloqueur » est un vrai interrupteur maître** : désactive le
+  ruleset DNR `ads` dans `background.js`, coupe le contournement SSAI, le strip,
+  le saut de mid-roll et le mute ; réversible sans F5 pour la partie page.
+- **Contournement SSAI** : `fetch(Request)` et `fetch(URL)` sont désormais
+  interceptés comme les URLs sous forme de chaîne (worker et page).
+- **Réglages à chaud** : changer « Écran noir », « Sauter les mid-roll »,
+  « Contournement SSAI » ou le bloqueur dans le popup s'applique aux workers
+  vidéo déjà en cours (plus besoin de F5) ; au démarrage, les réglages sont
+  appliqués de façon synchrone (cache `localStorage` sur l'origine Twitch).
+- **Mise à jour** : erreur réseau correctement remontée, vérification de
+  l'empreinte SHA-256 publiée par GitHub, contrôle de la version du ZIP,
+  sauvegarde/rollback en cas d'échec d'écriture, plafond d'entrées et de taille
+  du ZIP, rejet des noms Windows ambiguës (`:`, `*`, `?`, `"`, `<`, `>`, `|`,
+  point/espace final). `Twitch-Clean.bat` et `Twitch-Clean-Update.ps1`
+  vérifient aussi l'empreinte SHA-256 et la version de la Release.
+- **Corrigé** : plus de faux « À jour » quand GitHub est injoignable ; la
+  pastille `MAJ` n'est plus masquée par le compteur sur les onglets Twitch ;
+  le popup reconnaît un onglet non-Twitch sans permission `tabs` ; un codec
+  différent à résolution égale n'est plus accepté (évite les erreurs de
+  décodage 3000) ; `authorization` et `client-integrity` ne sont plus capturés ;
+  purge des index de chaînes quittées (30 min) sans toucher à la chaîne active ;
+  code mort retiré ; `main.js` attend `<html>` si nécessaire ; `spade.twitch.tv`
+  bloqué ; événements internes du worker non propagés au code Twitch.
+- **Permissions réduites** : `host_permissions` passe de 15 entrées à 4
+  (`api.github.com`, dépôt GitHub, `*.githubusercontent.com`, `*.twitch.tv`).
+  Les règles DNR `block` ne nécessitent pas de permission d'hôte pour les
+  domaines publicitaires.
 
 ## Personnaliser le blocage
 
