@@ -877,13 +877,13 @@
     }
 
     function applyStrip(key, url, text) {
-      // Playlist 100 % pub (pre-roll avant le direct) : remplacer tous les
-      // segments par le filler ne laisse aucune image au lecteur, qui reste
-      // bloque en etat "pub" (bouton play inutilisable). On laisse alors la
-      // vraie pub se jouer (son coupe par main.js) pour que le lecteur avance.
-      if (!hasLiveSegments(text)) return null;
+      // Applique aussi aux playlists 100 % pub (pre-roll ou fenetre mid-roll
+      // sans segment live) : les segments pub sont identifies puis servis par
+      // le filler local (aucun octet de pub telecharge). La structure de la
+      // playlist reste intacte (memes EXTINF, MEME MEDIA-SEQUENCE), donc le
+      // lecteur avance normalement sur le filler noir en attendant le direct.
       const strip = stripPlaylist(url, text);
-      if (strip.stripped === 0) return null;
+      if (strip.stripped === 0 && text.indexOf('stitched-ad') === -1) return null;
 
       if (deps.onStrip) {
         try {
